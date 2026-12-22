@@ -437,6 +437,10 @@ def calc_mi(
         * 100000
         * mi_grouped["population_%"]
     )
+    mi_grouped["crude_adj_var"] = (
+        mi_grouped["deaths"]
+        * (100000 * mi_grouped["population_%"] / mi_grouped["population"]) ** 2
+    )
 
     # calculate mortality improvement for each age_group
     mi_df_list = []
@@ -448,7 +452,9 @@ def calc_mi(
             mi_df_age = mi_grouped[mi_grouped["age_groups"] == age_group]
 
         mi_df_age = (
-            mi_df_age.groupby(["year"])[["crude_adj", "deaths", "population"]]
+            mi_df_age.groupby(["year"])[
+                ["crude_adj", "crude_adj_var", "deaths", "population"]
+            ]
             .sum()
             .reset_index()
         )
@@ -477,12 +483,18 @@ def calc_mi(
         if "whl" in options:
             # whittaker-henderson-lowrie (whl)
             log_rate = np.log(mi_df_age["crude_adj"])
+            whl_weights = mi_df_age["crude_adj"] ** 2 / mi_df_age["crude_adj_var"]
+            # optional: exclude covid from the trend
+            # whl_weights = whl_weights.where(~mi_df_age["year"].between(2020, 2022), 0)
+            # remove any infinite values
+            valid = np.isfinite(log_rate) & np.isfinite(whl_weights)
             smooth_log = graduation.whl(
-                rates=log_rate,
+                rates=log_rate.where(valid, 0),
+                weights=whl_weights.where(valid, 0),
                 horizontal_order=3,
                 horizontal_lambda=400,
             )
-            smooth_log = pd.Series(np.asarray(smooth_log), index=mi_df_age.index)
+            smooth_log = pd.Series(smooth_log, index=mi_df_age.index)
             mi_df_age["whl_3_pct"] = 1 - np.exp(smooth_log.diff())
 
         mi_df_list.append(mi_df_age)

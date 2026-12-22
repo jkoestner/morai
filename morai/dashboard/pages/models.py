@@ -718,7 +718,7 @@ def toggle_pdp_collapse(n_clicks, is_open, children):
         return [False] * len(is_open), children
 
     button_id = ctx.triggered[0]["prop_id"].split(".")[0]
-    button_idx = eval(button_id)["index"]
+    button_idx = json.loads(button_id)["index"]
 
     # Update the collapse states and button icons
     new_is_open = []

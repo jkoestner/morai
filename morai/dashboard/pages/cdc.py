@@ -939,6 +939,10 @@ def layout():
                                     "Crude adjusted rate = weighted sum (deaths / population) weighted by 2000 population age distribution. (per 100,000 people) ",
                                     html.Br(),
                                     "whl = whittaker-henderson-lowrie method for smoothing (order = 3, lamda=400)",
+                                    html.Br(),
+                                    "The rolling window is inclusive of the current year. "
+                                    "For example, `rolling=5` for observation year 2025 uses the period "
+                                    "2020-2025 (6 data points / 5 years of change).",
                                 ],
                                 color="info",
                                 className="py-2 mb-3 small",
@@ -2411,7 +2415,12 @@ def display_cdc_mi(
         cdc_mi_chart = charters.compare_rates(
             df=mi_df,
             x_axis="year",
-            rates=["1_year_mi_pct", f"{rolling_years}_year_mi_pct", "whl_3_pct"],
+            rates=[
+                "1_year_mi_pct",
+                f"{rolling_years}_year_mi_pct",
+                f"{rolling_years}_year_geo_mi_pct",
+                "whl_3_pct",
+            ],
         )
         tab_content = html.Div([dcc.Graph(figure=cdc_mi_chart)])
     # table

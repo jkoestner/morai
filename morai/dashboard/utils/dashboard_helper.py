@@ -6,6 +6,7 @@ Provides functions for common used functions in app.
 
 from __future__ import annotations
 
+import json
 import os
 from typing import TYPE_CHECKING, Any
 
@@ -599,7 +600,7 @@ def toggle_collapse(callback_context: Any, is_open: list, children: list) -> tup
 
     # find which button was clicked
     button_id = callback_context.triggered[0]["prop_id"].split(".")[0]
-    button_idx = eval(button_id)["index"]
+    button_idx = json.loads(button_id)["index"]
 
     # initialize
     new_is_open = []
