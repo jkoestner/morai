@@ -1337,6 +1337,40 @@ def get_dataset_filepath(filename: str) -> Path:
     return filepath
 
 
+def _get_allowed_filepath(
+    folder_name: str,
+    filename: str,
+    allowed_suffixes: set[str],
+) -> Path:
+    """
+    Resolve a plain filename inside ``FILES_PATH / folder_name`` safely.
+
+    Enforces no path separators, server-side allowlist membership against the
+    directory's files, allowed suffix, and resolved containment.
+    """
+    if not isinstance(filename, str) or not filename:
+        raise ValueError(f"Invalid {folder_name} filename.")
+    if Path(filename).name != filename:
+        raise ValueError(f"Invalid {folder_name} filename: {filename!r}")
+    base_dir = (helpers.FILES_PATH / folder_name).resolve()
+    if not base_dir.is_dir():
+        raise FileNotFoundError(f"Directory does not exist: {base_dir}")
+    allowed_files = {
+        name
+        for name in list_files_in_folder(str(base_dir))
+        if Path(name).suffix.lower() in allowed_suffixes
+    }
+    if filename not in allowed_files:
+        raise ValueError(f"File not allowed or not found: {filename!r}")
+    filepath = (base_dir / filename).resolve()
+    if (
+        not filepath.is_relative_to(base_dir)
+        or filepath.suffix.lower() not in allowed_suffixes
+    ):
+        raise ValueError(f"Invalid file path: {filename!r}")
+    return filepath
+
+
 def get_model_filepath(model_file: str) -> Path:
     """
     Resolve a model filename inside ``FILES_PATH / 'models'`` safely.
@@ -1355,22 +1389,29 @@ def get_model_filepath(model_file: str) -> Path:
         Validated resolved path to the ``.joblib`` model file.
 
     """
-    if not isinstance(model_file, str) or not model_file:
-        raise ValueError("Invalid model filename.")
-    if Path(model_file).name != model_file:
-        raise ValueError(f"Invalid model filename: {model_file!r}")
-    models_dir = (helpers.FILES_PATH / "models").resolve()
-    if not models_dir.is_dir():
-        raise FileNotFoundError(f"Models directory does not exist: {models_dir}")
-    allowed_files = {
-        name for name in list_files_in_folder(str(models_dir)) if name.endswith(".joblib")
-    }
-    if model_file not in allowed_files:
-        raise ValueError(f"Model file not allowed or not found: {model_file!r}")
-    filepath = (models_dir / model_file).resolve()
-    if not filepath.is_relative_to(models_dir) or filepath.suffix.lower() != ".joblib":
-        raise ValueError(f"Invalid model path: {model_file!r}")
-    return filepath
+    return _get_allowed_filepath("models", model_file, {".joblib"})
+
+
+def get_rate_filepath(rate_file: str) -> Path:
+    """
+    Resolve a rate filename inside ``FILES_PATH / 'rates'`` safely.
+
+    Validates that ``rate_file`` is a plain ``.csv`` or ``.xlsx`` filename
+    present in ``FILES_PATH / 'rates'`` and does not traverse outside that
+    directory.
+
+    Parameters
+    ----------
+    rate_file : str
+        Rate filename selected in the dashboard.
+
+    Returns
+    -------
+    filepath : Path
+        Validated resolved path to the rate file.
+
+    """
+    return _get_allowed_filepath("rates", rate_file, {".csv", ".xlsx"})
 
 
 def write_config(
