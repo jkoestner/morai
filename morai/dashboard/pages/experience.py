@@ -362,8 +362,13 @@ def _build_bookmarks_card():
 )
 def load_data(dataset, config, saved_filter_values):
     """Load data and create selectors."""
-    if dataset is None:
+    if dataset is None or config is None:
         raise dash.exceptions.PreventUpdate
+
+    try:
+        config = dh.get_trusted_config(config)
+    except ValueError as err:
+        raise dash.exceptions.PreventUpdate from err
 
     logger.debug("generate selectors and filters")
     filter_dict = dh.generate_filters(
@@ -460,6 +465,7 @@ def update_tab_content(
 
     try:
         logger.debug("creating tab content")
+        config = dh.get_trusted_config(config)
         config_dataset = config["datasets"][config["general"]["dataset"]]
 
         # callback context

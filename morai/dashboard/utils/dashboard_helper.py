@@ -8,7 +8,8 @@ from __future__ import annotations
 
 import json
 import os
-from typing import TYPE_CHECKING, Any
+from pathlib import Path
+from typing import Any
 
 import dash_bootstrap_components as dbc
 import duckdb
@@ -21,9 +22,6 @@ from morai.experience import tables
 from morai.utils import custom_logger, helpers
 
 logger = custom_logger.setup_logging(__name__)
-
-if TYPE_CHECKING:
-    from pathlib import Path
 
 num_to_str_count = 10
 
@@ -227,7 +225,7 @@ def generate_filters(
     filters = []
     str_cols = []
     num_cols = []
-    duckdb_source = None
+    duckdb_filepath: Path | None = None
 
     # get column types
     is_lazy = isinstance(df, pl.LazyFrame)
@@ -255,10 +253,8 @@ def generate_filters(
             exclude_cols + measures_and_rates if exclude_cols else measures_and_rates
         )
 
-        # filepath of the data source
-        duckdb_source = (
-            f"'{helpers.FILES_PATH / 'dataset' / config_dataset['filename']}'"
-        )
+        # validated filepath of the data source (prevents traversal and SQLi)
+        duckdb_filepath = get_dataset_filepath(config_dataset["filename"])
 
     if exclude_cols:
         columns = [col for col in columns if col not in exclude_cols]
@@ -268,57 +264,45 @@ def generate_filters(
 
     columns = sorted(columns)
 
-    # get unique counts - collect
-    if duckdb_source:
-        counts_sql = ", ".join(
-            [f'COUNT(DISTINCT "{col}") as "{col}"' for col in columns]
-        )
-        unique_counts = (
-            duckdb.sql(f"SELECT {counts_sql} FROM {duckdb_source}")
-            .pl()
-            .row(0, named=True)
-        )
-    else:
-        unique_counts = (
-            df.select([pl.col(col).n_unique().alias(col) for col in columns])
-            .collect()
-            .row(0, named=True)
-        )
-
-    # classify columns as categorical or numeric
-    cat_cols = []
-    num_cols_list = []
-    for col in columns:
-        col_dtype = schema[col]
-        if col_dtype not in pl.datatypes.group.NUMERIC_DTYPES:
-            cat_cols.append(col)
-        elif unique_counts[col] < num_to_str_count:
-            cat_cols.append(col)
-        else:
-            num_cols_list.append(col)
-
-    # apply filter type overrides from config
-    filter_type_overrides = config.get("filter_type_overrides", {}) if config else {}
-    for col, filter_type in filter_type_overrides.items():
-        if col not in columns:
-            continue
-        if filter_type == "checklist" and col in num_cols_list:
-            num_cols_list.remove(col)
-            cat_cols.append(col)
-        elif filter_type == "slider" and col in cat_cols:
-            cat_cols.remove(col)
-            num_cols_list.append(col)
-
-    # get categorical values - collect
+    # get unique counts and categorical values
     cat_values: dict[str, list] = {}
-    if cat_cols:
-        if duckdb_source:
+    if duckdb_filepath:
+        with duckdb.connect(
+            ":memory:",
+            config={
+                "autoinstall_known_extensions": False,
+                "autoload_known_extensions": False,
+            },
+        ) as con:
+            rel = (
+                con.read_parquet(str(duckdb_filepath))
+                if duckdb_filepath.suffix.lower() == ".parquet"
+                else con.read_csv(str(duckdb_filepath))
+            )
+            counts_expr = ", ".join(
+                [
+                    f'COUNT(DISTINCT "{_escape_sql_ident(col)}") '
+                    f'as "{_escape_sql_ident(col)}"'
+                    for col in columns
+                ]
+            )
+            unique_counts = rel.aggregate(counts_expr).pl().row(0, named=True)
+
+            cat_cols, num_cols_list = _classify_filter_columns(
+                columns=columns,
+                schema=schema,
+                unique_counts=unique_counts,
+                num_to_str_count=num_to_str_count,
+                config=config,
+            )
+
             for col in cat_cols:
+                escaped_col = _escape_sql_ident(col)
                 unique_vals = set(
-                    duckdb.sql(
-                        f'SELECT DISTINCT CAST("{col}" AS VARCHAR) as "{col}" '
-                        f"FROM {duckdb_source}"
+                    rel.project(
+                        f'CAST("{escaped_col}" AS VARCHAR) as "{escaped_col}"'
                     )
+                    .distinct()
                     .pl()[col]
                     .drop_nulls()
                     .to_list()
@@ -328,7 +312,22 @@ def generate_filters(
                     cat_values[col] = ordered
                 else:
                     cat_values[col] = sorted(unique_vals)
-        else:
+    else:
+        unique_counts = (
+            df.select([pl.col(col).n_unique().alias(col) for col in columns])
+            .collect()
+            .row(0, named=True)
+        )
+
+        cat_cols, num_cols_list = _classify_filter_columns(
+            columns=columns,
+            schema=schema,
+            unique_counts=unique_counts,
+            num_to_str_count=num_to_str_count,
+            config=config,
+        )
+
+        if cat_cols:
             cat_df = df.select(cat_cols).collect()
             for col in cat_cols:
                 unique_vals = set(
@@ -1200,14 +1199,55 @@ def generate_selectors(
     return selectors
 
 
-def load_config(dash_config_path: str = helpers.DASH_CONFIG_PATH) -> dict[str, Any]:
+def _escape_sql_ident(identifier: str) -> str:
+    """Escape double quotes in a SQL identifier."""
+    return identifier.replace('"', '""')
+
+
+def _classify_filter_columns(
+    columns: list[str],
+    schema: Any,
+    unique_counts: dict[str, Any],
+    num_to_str_count: int,
+    config: dict[str, Any] | None = None,
+) -> tuple[list[str], list[str]]:
+    """Classify filter columns into categorical and numeric lists."""
+    cat_cols: list[str] = []
+    num_cols_list: list[str] = []
+    for col in columns:
+        col_dtype = schema[col]
+        if col_dtype not in pl.datatypes.group.NUMERIC_DTYPES:
+            cat_cols.append(col)
+        elif unique_counts[col] < num_to_str_count:
+            cat_cols.append(col)
+        else:
+            num_cols_list.append(col)
+
+    filter_type_overrides = config.get("filter_type_overrides", {}) if config else {}
+    for col, filter_type in filter_type_overrides.items():
+        if col not in columns:
+            continue
+        if filter_type == "checklist" and col in num_cols_list:
+            num_cols_list.remove(col)
+            cat_cols.append(col)
+        elif filter_type == "slider" and col in cat_cols:
+            cat_cols.remove(col)
+            num_cols_list.append(col)
+
+    return cat_cols, num_cols_list
+
+
+def load_config(
+    dash_config_path: str | Path | None = None,
+) -> dict[str, Any]:
     """
     Load the yaml configuration file.
 
     Parameters
     ----------
-    dash_config_path : str
-        Path to the yaml configuration file.
+    dash_config_path : str | Path | None
+        Path to the yaml configuration file. Defaults to
+        ``helpers.DASH_CONFIG_PATH``.
 
     Returns
     -------
@@ -1215,10 +1255,86 @@ def load_config(dash_config_path: str = helpers.DASH_CONFIG_PATH) -> dict[str, A
         Configuration dictionary.
 
     """
+    if dash_config_path is None:
+        dash_config_path = helpers.DASH_CONFIG_PATH
     with open(dash_config_path, "r") as file:
         config = yaml.safe_load(file)
     config.pop("tokens", None)
     return config
+
+
+def get_trusted_config(
+    client_config: dict[str, Any] | str | None,
+    dash_config_path: str | Path | None = None,
+) -> dict[str, Any]:
+    """
+    Reload server-side dashboard config and select only a validated dataset.
+
+    Client-side ``dcc.Store`` payloads can be tampered with, so dataset
+    definitions, file paths, and column metadata are always read from the
+    server configuration file.
+
+    Parameters
+    ----------
+    client_config : dict | str | None
+        Untrusted dataset name or config-shaped payload from the browser.
+    dash_config_path : str | Path
+        Path to the server dashboard configuration file.
+
+    Returns
+    -------
+    config : dict
+        Trusted server-side configuration dictionary.
+
+    """
+    server_config = load_config(dash_config_path)
+    selected_dataset: Any = None
+    if isinstance(client_config, str):
+        selected_dataset = client_config
+    elif isinstance(client_config, dict):
+        general = client_config.get("general")
+        if isinstance(general, dict):
+            selected_dataset = general.get("dataset")
+    elif client_config is not None:
+        raise ValueError("Invalid configuration selection.")
+
+    if selected_dataset is not None:
+        if not isinstance(selected_dataset, str) or selected_dataset not in (
+            server_config.get("datasets", {})
+        ):
+            raise ValueError(f"Unknown dataset: {selected_dataset!r}")
+        server_config["general"]["dataset"] = selected_dataset
+
+    return server_config
+
+
+def get_dataset_filepath(filename: str) -> Path:
+    """
+    Resolve a dataset filename inside ``FILES_PATH / 'dataset'`` safely.
+
+    Prevents path traversal outside the dataset directory and restricts files
+    to supported dataset formats (``.parquet``, ``.csv``).
+
+    Parameters
+    ----------
+    filename : str
+        Dataset filename from the server configuration.
+
+    Returns
+    -------
+    filepath : Path
+        Validated resolved path to the dataset file.
+
+    """
+    if not isinstance(filename, str) or not filename:
+        raise ValueError("Invalid dataset filename.")
+    dataset_dir = (helpers.FILES_PATH / "dataset").resolve()
+    filepath = (dataset_dir / filename).resolve()
+    if not filepath.is_relative_to(dataset_dir) or filepath == dataset_dir:
+        raise ValueError(f"Invalid dataset path: {filename!r}")
+    if filepath.suffix.lower() not in {".parquet", ".csv"}:
+        raise ValueError(f"Unsupported dataset file type: {filepath.suffix!r}")
+    return filepath
 
 
 def write_config(

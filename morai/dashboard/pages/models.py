@@ -314,6 +314,11 @@ def load_pdp_selectors(pathname, config, dataset):
         logger.warning("Dataset is None in load_pdp_selectors")
         return dash.no_update, dash.no_update
 
+    try:
+        config = dh.get_trusted_config(config)
+    except ValueError as err:
+        raise dash.exceptions.PreventUpdate from err
+
     # create the pdp selectors
     pdp_selectors = dh.generate_selectors(
         config=config,
@@ -540,11 +545,16 @@ def clicked_cell_importance_dictionary(cell):
 )
 def clicked_cell_target_dictionary(cell, model_data, config):
     """Clicked cell target dictionary."""
-    if not cell:
+    if not cell or config is None:
         raise dash.exceptions.PreventUpdate
 
     if cell["value"] is None:
         return dcc.Markdown("No data to display")
+
+    try:
+        config = dh.get_trusted_config(config)
+    except ValueError as err:
+        raise dash.exceptions.PreventUpdate from err
 
     # target chart parameters
     model = cell["value"]
@@ -687,8 +697,13 @@ def toggle_pdp_filters_offcanvas(n_clicks, is_open):
 )
 def reset_pdp_filters(n_clicks, dataset, config):
     """Reset all filters to default values."""
-    if not n_clicks:
+    if not n_clicks or config is None:
         raise dash.exceptions.PreventUpdate
+
+    try:
+        config = dh.get_trusted_config(config)
+    except ValueError as err:
+        raise dash.exceptions.PreventUpdate from err
 
     logger.debug("resetting filters")
     filter_dict = dh.generate_filters(df=dataset, prefix="pdp", config=config)

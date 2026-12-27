@@ -280,23 +280,27 @@ def load_config(n_clicks, dataset):
 
     try:
         logger.debug("load config")
-        config = dh.load_config()
-        if dataset is not None:
-            config["general"]["dataset"] = dataset
+        config = dh.get_trusted_config(dataset)
+        dataset_name = config["general"]["dataset"]
 
         # load dataset
         # only works with parquet, csv files
         # could add more
         logger.debug("load data")
-        config_dataset = config["datasets"][config["general"]["dataset"]]
-        file_path = helpers.FILES_PATH / "dataset" / config_dataset["filename"]
-        if file_path.suffix == ".parquet":
+        config_dataset = config["datasets"][dataset_name]
+        file_path = dh.get_dataset_filepath(config_dataset["filename"])
+        if file_path.suffix.lower() == ".parquet":
             pl.enable_string_cache()
             lzdf = pl.scan_parquet(file_path)
-        if file_path.suffix == ".csv":
+        elif file_path.suffix.lower() == ".csv":
             lzdf = pl.read_csv(file_path)
 
-        return config, Serverside(lzdf, key=config["general"]["dataset"]), False, ""
+        return (
+            {"general": {"dataset": dataset_name}},
+            Serverside(lzdf, key=dataset_name),
+            False,
+            "",
+        )
 
     except Exception as e:
         logger.error(f"Error loading config: {e}")
@@ -314,6 +318,11 @@ def display_config(pathname, config):
     """Display the configuration file."""
     if pathname != "/" or config is None:
         raise dash.exceptions.PreventUpdate
+
+    try:
+        config = dh.get_trusted_config(config)
+    except ValueError as err:
+        raise dash.exceptions.PreventUpdate from err
 
     # display config
     logger.debug("display config")
