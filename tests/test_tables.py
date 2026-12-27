@@ -6,6 +6,7 @@ from pathlib import Path
 import numpy as np
 import numpy.testing as npt
 import pandas as pd
+import pytest
 
 from morai import models
 from morai.experience import tables
@@ -303,6 +304,37 @@ def test_formula_grade():
         0,
         err_msg="The multiple should be 0 when smoker_status_encode is 0.",
     )
+
+    # safe numpy helper in formula
+    np_formula = "np.where(['smoker_status_encode'] == 1, multiple, 1.0)"
+    np_mult = tables._formula_grade(
+        df=experience_df,
+        multiple=1.5,
+        formula=np_formula,
+    )
+    npt.assert_equal(np_mult[0], 1.0)
+    npt.assert_equal(np_mult[1], 1.5)
+
+
+def test_formula_grade_blocks_unsafe_expressions():
+    """Malicious or disallowed expressions in grade formulas must raise ValueError."""
+    unsafe_formulas = [
+        "__import__('os').system('echo pwned')",
+        "open('README.md').read()",
+        "(1).__class__.__base__.__subclasses__()",
+        "np.__builtins__",
+        "np.load('evil.npy')",
+        "df.eval('1 + 1')",
+        "(lambda x: x)(1)",
+        "[x for x in [1, 2]]",
+    ]
+    for bad_formula in unsafe_formulas:
+        with pytest.raises(ValueError):
+            tables._formula_grade(
+                df=experience_df,
+                multiple=1.25,
+                formula=bad_formula,
+            )
 
 
 def test_compare_tables():

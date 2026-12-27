@@ -13,8 +13,10 @@ MortTable additionally supports: soa
 
 from __future__ import annotations
 
+import ast
 import copy
 import itertools
+import operator
 import re
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, ClassVar
@@ -1830,14 +1832,173 @@ def _create_grid(
     return mort_grid
 
 
+_MAX_FORMULA_AST_NODES = 250
+
+_GRADE_BIN_OPS: dict[type[ast.operator], Any] = {
+    ast.Add: operator.add,
+    ast.Sub: operator.sub,
+    ast.Mult: operator.mul,
+    ast.Div: operator.truediv,
+    ast.FloorDiv: operator.floordiv,
+    ast.Mod: operator.mod,
+    ast.Pow: operator.pow,
+    ast.BitAnd: operator.and_,
+    ast.BitOr: operator.or_,
+}
+
+_GRADE_UNARY_OPS: dict[type[ast.unaryop], Any] = {
+    ast.UAdd: operator.pos,
+    ast.USub: operator.neg,
+    ast.Invert: operator.invert,
+}
+
+_GRADE_CMP_OPS: dict[type[ast.cmpop], Any] = {
+    ast.Eq: operator.eq,
+    ast.NotEq: operator.ne,
+    ast.Lt: operator.lt,
+    ast.LtE: operator.le,
+    ast.Gt: operator.gt,
+    ast.GtE: operator.ge,
+}
+
+_SAFE_GRADE_NP_FUNCS: dict[str, Any] = {
+    "abs": np.abs,
+    "ceil": np.ceil,
+    "clip": np.clip,
+    "exp": np.exp,
+    "floor": np.floor,
+    "log": np.log,
+    "log10": np.log10,
+    "maximum": np.maximum,
+    "minimum": np.minimum,
+    "power": np.power,
+    "round": np.round,
+    "select": np.select,
+    "sqrt": np.sqrt,
+    "where": np.where,
+}
+
+_SAFE_GRADE_SERIES_METHODS: set[str] = {
+    "abs",
+    "add",
+    "clip",
+    "div",
+    "fillna",
+    "mask",
+    "mul",
+    "pow",
+    "round",
+    "sub",
+    "where",
+}
+
+
+def _eval_grade_call(node: ast.Call, df: pd.DataFrame, multiple_val: Any) -> Any:
+    """Evaluate an allowlisted np.* or pd.Series method call in a grade formula."""
+    if not isinstance(node.func, ast.Attribute):
+        raise ValueError("Only allowlisted np.* or Series methods may be called.")
+    method_name = node.func.attr
+    args = [_eval_grade_node(arg, df, multiple_val) for arg in node.args]
+    kwargs: dict[str, Any] = {}
+    for kw in node.keywords:
+        if kw.arg is None:
+            raise ValueError("Keyword unpacking (**kwargs) is not allowed.")
+        kwargs[kw.arg] = _eval_grade_node(kw.value, df, multiple_val)
+
+    if isinstance(node.func.value, ast.Name) and node.func.value.id == "np":
+        np_func = _SAFE_GRADE_NP_FUNCS.get(method_name)
+        if np_func is None:
+            raise ValueError(f"Disallowed numpy function: np.{method_name}")
+        return np_func(*args, **kwargs)
+
+    target = _eval_grade_node(node.func.value, df, multiple_val)
+    if isinstance(target, pd.Series) and method_name in _SAFE_GRADE_SERIES_METHODS:
+        return getattr(target, method_name)(*args, **kwargs)
+
+    raise ValueError(f"Disallowed method call in grade formula: {method_name!r}")
+
+
+def _eval_grade_node(node: ast.AST, df: pd.DataFrame, multiple_val: Any) -> Any:
+    """Safely evaluate a restricted AST node for rate grading formulas."""
+    result: Any
+    if isinstance(node, ast.Expression):
+        result = _eval_grade_node(node.body, df, multiple_val)
+    elif isinstance(node, ast.Constant):
+        if not isinstance(node.value, (int, float, bool, str)):
+            raise ValueError(
+                f"Unsupported constant type in grade formula: {node.value!r}"
+            )
+        result = node.value
+    elif isinstance(node, ast.Name):
+        if node.id != "multiple":
+            raise ValueError(f"Disallowed identifier in grade formula: {node.id!r}")
+        result = multiple_val
+    elif isinstance(node, ast.List):
+        result = [_eval_grade_node(elt, df, multiple_val) for elt in node.elts]
+    elif isinstance(node, ast.Tuple):
+        result = tuple(_eval_grade_node(elt, df, multiple_val) for elt in node.elts)
+    elif isinstance(node, ast.Subscript):
+        if not (isinstance(node.value, ast.Name) and node.value.id == "df"):
+            raise ValueError("Subscripting is only allowed on dataframe columns.")
+        if not (
+            isinstance(node.slice, ast.Constant) and isinstance(node.slice.value, str)
+        ):
+            raise ValueError("Dataframe column subscript must be a string literal.")
+        col_name = node.slice.value
+        if col_name not in df.columns:
+            raise ValueError(
+                f"Variable '{col_name}' not found in dataframe or rate map."
+            )
+        result = df[col_name]
+    elif isinstance(node, ast.UnaryOp):
+        unary_fn = _GRADE_UNARY_OPS.get(type(node.op))
+        if unary_fn is None:
+            raise ValueError(
+                f"Unsupported unary operator: {type(node.op).__name__}"
+            )
+        result = unary_fn(_eval_grade_node(node.operand, df, multiple_val))
+    elif isinstance(node, ast.BinOp):
+        bin_fn = _GRADE_BIN_OPS.get(type(node.op))
+        if bin_fn is None:
+            raise ValueError(
+                f"Unsupported binary operator: {type(node.op).__name__}"
+            )
+        result = bin_fn(
+            _eval_grade_node(node.left, df, multiple_val),
+            _eval_grade_node(node.right, df, multiple_val),
+        )
+    elif isinstance(node, ast.Compare):
+        if len(node.ops) != 1 or len(node.comparators) != 1:
+            raise ValueError("Chained comparisons are not supported in grade formula.")
+        cmp_fn = _GRADE_CMP_OPS.get(type(node.ops[0]))
+        if cmp_fn is None:
+            raise ValueError(
+                f"Unsupported comparison operator: {type(node.ops[0]).__name__}"
+            )
+        result = cmp_fn(
+            _eval_grade_node(node.left, df, multiple_val),
+            _eval_grade_node(node.comparators[0], df, multiple_val),
+        )
+    elif isinstance(node, ast.Call):
+        result = _eval_grade_call(node, df, multiple_val)
+    else:
+        raise ValueError(
+            f"Unsupported syntax in grade formula: {type(node).__name__}"
+        )
+
+    return result
+
+
 def _formula_grade(df: pd.DataFrame, multiple: float | str, formula: str) -> pd.Series:
     """
     Calculate individual grade from a formula string and multiple.
 
-    If the multiple is a string the multiple will be used as a column name in
-    the dataframe.
+    Uses a restricted AST evaluator (no ``eval()``) supporting arithmetic,
+    comparisons, ``['col']`` column lookups, ``multiple``, and an allowlist of
+    pure-math ``np.*`` functions and ``pd.Series`` methods.
 
-    If the multiple is a float the multiple will be used as a value.
+    If ``multiple`` is a string it is treated as a column name in ``df``;
+    if numeric, it is used directly as a scalar value.
 
     Parameters
     ----------
@@ -1856,16 +2017,11 @@ def _formula_grade(df: pd.DataFrame, multiple: float | str, formula: str) -> pd.
         The graded multiple.
 
     """
-    # replace ['variable'] with df['variable']
-    formula = re.sub(
-        r"\[\s*['\"](\w+)['\"]\s*\]",
-        r'df["\1"]',
-        formula,
-    )
+    if not isinstance(formula, str) or not formula.strip():
+        raise ValueError("Grade formula must be a non-empty string.")
 
     # check if variables exist in df
-    variables = re.findall(r"\[\s*['\"](\w+)['\"]\s*\]", formula)
-    variables = list(set(variables))
+    variables = list(set(re.findall(r"\[\s*['\"](\w+)['\"]\s*\]", formula)))
     missing_variables = [
         variable for variable in variables if variable not in df.columns
     ]
@@ -1875,22 +2031,27 @@ def _formula_grade(df: pd.DataFrame, multiple: float | str, formula: str) -> pd.
             f"are not in the rate map."
         )
 
-    # replace multiple with the value
+    # replace ['variable'] with df["variable"] for AST parsing
+    parsed_formula = re.sub(
+        r"\[\s*['\"](\w+)['\"]\s*\]",
+        r'df["\1"]',
+        formula,
+    )
+
     if isinstance(multiple, str):
-        formula = re.sub(r"\bmultiple\b", f'df["{multiple}"]', formula)
+        if multiple not in df.columns:
+            raise ValueError(f"Multiple column '{multiple}' not found in dataframe.")
+        multiple_val: Any = df[multiple]
     else:
-        formula = re.sub(r"\bmultiple\b", str(multiple), formula)
+        multiple_val = multiple
 
-    # evaluate the formula
+    logger.debug(f"calculating grade using formula: {parsed_formula}")
     try:
-        logger.debug(f"calculating grade using formula: {formula}")
-        graded_mult = eval(formula, {"np": np, "df": df})
-    except Exception as e:
-        logger.error(
-            f"was not able to calculate multiple {multiple} using "
-            f"formula {formula}, most likely due to a syntax error in the formula."
-        )
-        logger.error(e)
-        return df
+        tree = ast.parse(parsed_formula.strip(), mode="eval")
+    except SyntaxError as e:
+        raise ValueError(f"Syntax error in grade formula: {formula!r}") from e
 
-    return graded_mult
+    if sum(1 for _ in ast.walk(tree)) > _MAX_FORMULA_AST_NODES:
+        raise ValueError("Grade formula exceeds maximum allowed complexity.")
+
+    return _eval_grade_node(tree, df=df, multiple_val=multiple_val)

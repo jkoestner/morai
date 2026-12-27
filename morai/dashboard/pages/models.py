@@ -608,9 +608,10 @@ def display_pdp(
         return dash.no_update, True, "Model file or x-axis column is not selected."
 
     try:
-        # load model
-        model = joblib.load(helpers.FILES_PATH / "models" / model_file)
-        model_name = model_file.split(".")[0]
+        # validate model_file against server-side models directory before loading
+        model_path = dh.get_model_filepath(model_file)
+        model = joblib.load(model_path)
+        model_name = model_path.stem
 
         # get model parameters
         standardize = model_results.model[

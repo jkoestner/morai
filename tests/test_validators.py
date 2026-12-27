@@ -2,6 +2,7 @@
 
 import pandas as pd
 import polars as pl
+import pytest
 
 from morai.experience import validators
 from morai.utils import helpers
@@ -61,3 +62,46 @@ def test_replace_newlines_in_dict() -> None:
     }
     result = validators._replace_newlines_in_dict(data, old="\n", new=" ")
     assert result == expected
+
+
+def test_repo_checks_yaml_parses_safely() -> None:
+    """All default repository checks in files/checks/checks.yaml must parse."""
+    checks = validators.get_checks()
+    assert len(checks) > 0
+    for check_name, check_expr in checks.items():
+        parsed = validators._parse_check_expr(check_expr)
+        assert isinstance(parsed, pl.Expr), f"Check '{check_name}' did not parse"
+
+
+def test_parse_check_expr_supports_expr_methods() -> None:
+    """Allowlisted Polars Expr methods (is_in, is_null, str.*) work in checks."""
+    check_dict = {
+        "in_shapes": "pl.col('shape').is_in(['circle'])",
+        "str_starts": "pl.col('shape').str.starts_with('tri')",
+    }
+    output = validators.run_checks(lzdf=lzdf, check_dict=check_dict)
+    assert output.loc[output["checks"] == "in_shapes", "result"].iloc[0] == 1
+    assert output.loc[output["checks"] == "str_starts", "result"].iloc[0] == 1
+
+
+def test_checks_block_unsafe_expressions() -> None:
+    """Malicious check expressions must be rejected without executing code."""
+    unsafe_checks = [
+        "__import__('os').system('echo pwned')",
+        "open('README.md').read()",
+        "pl.read_csv('README.md')",
+        "(1).__class__.__mro__",
+        "(lambda: pl.col('id') > 0)()",
+        "exec('import os')",
+    ]
+    for bad_expr in unsafe_checks:
+        with pytest.raises(ValueError):
+            validators._parse_check_expr(bad_expr)
+        with pytest.raises(ValueError):
+            validators.view_single_check(
+                lzdf=lzdf, check_dict={"bad": bad_expr}, check_name="bad"
+            )
+
+    # run_checks catches evaluation errors per check and records None
+    out = validators.run_checks(lzdf=lzdf, check_dict={"bad": unsafe_checks[0]})
+    assert pd.isna(out.loc[out["checks"] == "bad", "result"].iloc[0])

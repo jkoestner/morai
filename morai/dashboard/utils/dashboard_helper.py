@@ -1337,6 +1337,42 @@ def get_dataset_filepath(filename: str) -> Path:
     return filepath
 
 
+def get_model_filepath(model_file: str) -> Path:
+    """
+    Resolve a model filename inside ``FILES_PATH / 'models'`` safely.
+
+    Validates that ``model_file`` is a plain ``.joblib`` filename present in
+    ``FILES_PATH / 'models'`` and does not traverse outside that directory.
+
+    Parameters
+    ----------
+    model_file : str
+        Model filename selected in the dashboard.
+
+    Returns
+    -------
+    filepath : Path
+        Validated resolved path to the ``.joblib`` model file.
+
+    """
+    if not isinstance(model_file, str) or not model_file:
+        raise ValueError("Invalid model filename.")
+    if Path(model_file).name != model_file:
+        raise ValueError(f"Invalid model filename: {model_file!r}")
+    models_dir = (helpers.FILES_PATH / "models").resolve()
+    if not models_dir.is_dir():
+        raise FileNotFoundError(f"Models directory does not exist: {models_dir}")
+    allowed_files = {
+        name for name in list_files_in_folder(str(models_dir)) if name.endswith(".joblib")
+    }
+    if model_file not in allowed_files:
+        raise ValueError(f"Model file not allowed or not found: {model_file!r}")
+    filepath = (models_dir / model_file).resolve()
+    if not filepath.is_relative_to(models_dir) or filepath.suffix.lower() != ".joblib":
+        raise ValueError(f"Invalid model path: {model_file!r}")
+    return filepath
+
+
 def write_config(
     config: dict[str, Any], dash_config_path: str = helpers.DASH_CONFIG_PATH
 ) -> None:
