@@ -231,13 +231,14 @@ def set_active_link(hash, href):
     [Input("url", "pathname")],
     [State("store-dataset", "data"), State("store-config", "data")],
 )
-def update_charts(pathname, dataset, config):
+def update_charts(pathname, dataset_name, config):
     """Update charts when page is loaded."""
-    if pathname != "/explore" or dataset is None or config is None:
+    if pathname != "/explore" or not dataset_name or config is None:
         raise dash.exceptions.PreventUpdate
     try:
         config = dh.get_trusted_config(config)
-    except ValueError as err:
+        dataset = dh.load_dataset(config)
+    except (ValueError, FileNotFoundError) as err:
         raise dash.exceptions.PreventUpdate from err
     logger.debug("update explore charts")
     config_dataset = config["datasets"][config["general"]["dataset"]]

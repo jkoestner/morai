@@ -14,6 +14,7 @@ import dash_extensions.enrich as dash
 import psutil
 from dash_extensions.enrich import html
 
+from morai.dashboard.utils import dashboard_helper as dh
 from morai.integrations import cdc
 from morai.utils import config_helper, custom_logger
 
@@ -31,6 +32,16 @@ dash.register_page(
 # Registry of all lru_cache-decorated functions to report on
 _CACHED_FUNCTIONS: list[Any] = [
     ("get_cdc_reference", "morai.integrations.cdc", cdc.get_cdc_reference),
+    (
+        "_load_dataset_cached",
+        "morai.dashboard.utils.dashboard_helper",
+        dh._load_dataset_cached,
+    ),
+    (
+        "_load_model_results_cached",
+        "morai.dashboard.utils.dashboard_helper",
+        dh._load_model_results_cached,
+    ),
 ]
 
 #   _                            _

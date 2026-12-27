@@ -12,7 +12,6 @@ from dash_extensions.enrich import (
     ALL,
     Input,
     Output,
-    Serverside,
     State,
     callback,
     callback_context,
@@ -23,8 +22,8 @@ from dash_extensions.enrich import (
 from morai.dashboard.components import dash_formats
 from morai.dashboard.utils import dashboard_helper as dh
 from morai.experience import charters
-from morai.forecast import metrics, preprocessors
-from morai.utils import custom_logger, helpers
+from morai.forecast import preprocessors
+from morai.utils import custom_logger
 
 logger = custom_logger.setup_logging(__name__)
 
@@ -286,17 +285,16 @@ def load_model_results(pathname):
     if pathname != "/model":
         raise dash.exceptions.PreventUpdate
 
-    if not (helpers.FILES_PATH / "result" / "model_results.json").exists():
+    try:
+        dh.load_model_results()
+    except FileNotFoundError:
         return (
             dash.no_update,
             True,
             "Need to put results in the model_results.json file to display results.",
         )
 
-    # load models
-    model_results = metrics.ModelResults(filepath="model_results.json")
-
-    return Serverside(model_results, key="model_results"), False, ""
+    return True, False, ""
 
 
 @callback(
@@ -304,19 +302,20 @@ def load_model_results(pathname):
     Input("url", "pathname"),
     [State("store-config", "data"), State("store-dataset", "data")],
 )
-def load_pdp_selectors(pathname, config, dataset):
+def load_pdp_selectors(pathname, config, dataset_name):
     """Load pdp selectors."""
     if pathname != "/model" or config is None:
         raise dash.exceptions.PreventUpdate
 
     # Add check for dataset
-    if dataset is None:
+    if not dataset_name:
         logger.warning("Dataset is None in load_pdp_selectors")
         return dash.no_update, dash.no_update
 
     try:
         config = dh.get_trusted_config(config)
-    except ValueError as err:
+        dataset = dh.load_dataset(config)
+    except (ValueError, FileNotFoundError) as err:
         raise dash.exceptions.PreventUpdate from err
 
     # create the pdp selectors
@@ -351,10 +350,15 @@ def load_pdp_selectors(pathname, config, dataset):
     ],
     [Input("url", "pathname"), Input("store-model-results", "data")],
 )
-def display_model_results(pathname, model_results):
+def display_model_results(pathname, model_results_ready):
     """Load model results."""
-    if pathname != "/model" or model_results is None:
+    if pathname != "/model" or not model_results_ready:
         raise dash.exceptions.PreventUpdate
+
+    try:
+        model_results = dh.load_model_results()
+    except FileNotFoundError as err:
+        raise dash.exceptions.PreventUpdate from err
 
     logger.debug("Display model results")
     # load models
@@ -543,9 +547,9 @@ def clicked_cell_importance_dictionary(cell):
     Input("grid-target-dictionary", "cellClicked"),
     [State("store-dataset", "data"), State("store-config", "data")],
 )
-def clicked_cell_target_dictionary(cell, model_data, config):
+def clicked_cell_target_dictionary(cell, dataset_name, config):
     """Clicked cell target dictionary."""
-    if not cell or config is None:
+    if not cell or not dataset_name or config is None:
         raise dash.exceptions.PreventUpdate
 
     if cell["value"] is None:
@@ -553,7 +557,8 @@ def clicked_cell_target_dictionary(cell, model_data, config):
 
     try:
         config = dh.get_trusted_config(config)
-    except ValueError as err:
+        model_data = dh.load_dataset(config)
+    except (ValueError, FileNotFoundError) as err:
         raise dash.exceptions.PreventUpdate from err
 
     # target chart parameters
@@ -592,7 +597,12 @@ def clicked_cell_target_dictionary(cell, model_data, config):
     ],
 )
 def display_pdp(
-    n_clicks, model_results, model_data, pdp_selectors, pdp_str_filters, pdp_num_filters
+    n_clicks,
+    model_results_ready,
+    dataset_name,
+    pdp_selectors,
+    pdp_str_filters,
+    pdp_num_filters,
 ):
     """Create pdp."""
     if n_clicks is None:
@@ -607,7 +617,14 @@ def display_pdp(
     if model_file is None or x_axis_col is None:
         return dash.no_update, True, "Model file or x-axis column is not selected."
 
+    if not model_results_ready or not dataset_name:
+        return dash.no_update, True, "Dataset or model results are not loaded."
+
     try:
+        model_results = dh.load_model_results()
+        config = dh.get_trusted_config(dataset_name)
+        model_data = dh.load_dataset(config)
+
         # validate model_file against server-side models directory before loading
         model_path = dh.get_model_filepath(model_file)
         model = joblib.load(model_path)
@@ -696,21 +713,23 @@ def toggle_pdp_filters_offcanvas(n_clicks, is_open):
     [State("store-dataset", "data"), State("store-config", "data")],
     prevent_initial_call=True,
 )
-def reset_pdp_filters(n_clicks, dataset, config):
+def reset_pdp_filters(n_clicks, dataset_name, config):
     """Reset all filters to default values."""
-    if not n_clicks or config is None:
+    if not n_clicks or not dataset_name or config is None:
         raise dash.exceptions.PreventUpdate
 
     try:
         config = dh.get_trusted_config(config)
-    except ValueError as err:
+        dataset = dh.load_dataset(config)
+    except (ValueError, FileNotFoundError) as err:
         raise dash.exceptions.PreventUpdate from err
 
     logger.debug("resetting filters")
     filter_dict = dh.generate_filters(df=dataset, prefix="pdp", config=config)
     str_reset_values = [[]] * len(filter_dict["str_cols"])
     num_reset_values = [
-        [dataset[col].min(), dataset[col].max()] for col in filter_dict["num_cols"]
+        [filter_dict["min_max"][f"{col}_min"], filter_dict["min_max"][f"{col}_max"]]
+        for col in filter_dict["num_cols"]
     ]
     return str_reset_values, num_reset_values
 

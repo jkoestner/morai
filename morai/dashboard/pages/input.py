@@ -1,18 +1,16 @@
 """
 Data Input dashboard.
 
-Uses Serverside for storing the dataset as it is too large to store in browser.
+Loads and validates the active dataset selection on the server.
 """
 
 import json
 
 import dash_bootstrap_components as dbc
 import dash_extensions.enrich as dash
-import polars as pl
 from dash_extensions.enrich import (
     Input,
     Output,
-    Serverside,
     State,
     callback,
     dcc,
@@ -23,8 +21,6 @@ from morai.dashboard.utils import dashboard_helper as dh
 from morai.utils import custom_logger, helpers
 
 logger = custom_logger.setup_logging(__name__)
-# `enable_string_cache` helps with categorical type values
-pl.enable_string_cache()
 
 dash.register_page(
     __name__,
@@ -283,21 +279,13 @@ def load_config(n_clicks, dataset):
         config = dh.get_trusted_config(dataset)
         dataset_name = config["general"]["dataset"]
 
-        # load dataset
-        # only works with parquet, csv files
-        # could add more
+        # validate and warm server-side cached dataset
         logger.debug("load data")
-        config_dataset = config["datasets"][dataset_name]
-        file_path = dh.get_dataset_filepath(config_dataset["filename"])
-        if file_path.suffix.lower() == ".parquet":
-            pl.enable_string_cache()
-            lzdf = pl.scan_parquet(file_path)
-        elif file_path.suffix.lower() == ".csv":
-            lzdf = pl.read_csv(file_path)
+        dh.load_dataset(config)
 
         return (
             {"general": {"dataset": dataset_name}},
-            Serverside(lzdf, key=dataset_name),
+            dataset_name,
             False,
             "",
         )

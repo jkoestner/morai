@@ -17,7 +17,7 @@ with "standard font"
 import dash_bootstrap_components as dbc
 import dash_extensions.enrich as dash
 import dash_mantine_components as dmc
-from dash_extensions.enrich import DashProxy, ServersideOutputTransform, dcc, html
+from dash_extensions.enrich import DashProxy, dcc, html
 
 from morai import __version__
 from morai.dashboard.components import common_build
@@ -40,7 +40,6 @@ app = DashProxy(
         dbc.themes.FLATLY,
         "https://use.fontawesome.com/releases/v5.15.4/css/all.css",
     ],
-    transforms=[ServersideOutputTransform()],
 )
 server = app.server
 app.config.suppress_callback_exceptions = True

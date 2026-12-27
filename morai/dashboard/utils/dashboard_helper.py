@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import json
 import os
+from functools import lru_cache
 from pathlib import Path
 from typing import Any
 
@@ -19,6 +20,7 @@ import yaml
 from dash import dcc, html
 
 from morai.experience import tables
+from morai.forecast import metrics
 from morai.utils import custom_logger, helpers
 
 logger = custom_logger.setup_logging(__name__)
@@ -1414,6 +1416,66 @@ def get_rate_filepath(rate_file: str) -> Path:
     return _get_allowed_filepath("rates", rate_file, {".csv", ".xlsx"})
 
 
+@lru_cache(maxsize=8)
+def _load_dataset_cached(filepath_str: str, mtime_ns: int) -> pl.LazyFrame:
+    """Scan a validated parquet or csv dataset into an immutable LazyFrame."""
+    del mtime_ns  # used solely as cache invalidation key
+    filepath = Path(filepath_str)
+    if filepath.suffix.lower() == ".parquet":
+        return pl.scan_parquet(filepath)
+    if filepath.suffix.lower() == ".csv":
+        return pl.scan_csv(filepath)
+    raise ValueError(f"Unsupported dataset file type: {filepath.suffix!r}")
+
+
+def load_dataset(config: dict[str, Any]) -> pl.LazyFrame:
+    """
+    Load the active dataset from a trusted server config using an LRU cache.
+
+    Parameters
+    ----------
+    config : dict
+        Trusted server-side dashboard configuration dictionary.
+
+    Returns
+    -------
+    lzdf : pl.LazyFrame
+        LazyFrame scanning the validated dataset file.
+
+    """
+    dataset_name = config["general"]["dataset"]
+    config_dataset = config["datasets"][dataset_name]
+    file_path = get_dataset_filepath(config_dataset["filename"])
+    if not file_path.is_file():
+        raise FileNotFoundError(f"Dataset file not found: {file_path.name}")
+    return _load_dataset_cached(str(file_path), file_path.stat().st_mtime_ns)
+
+
+@lru_cache(maxsize=2)
+def _load_model_results_cached(
+    filepath_str: str, mtime_ns: int
+) -> metrics.ModelResults:
+    """Load ``model_results.json`` into a cached ``ModelResults`` instance."""
+    del mtime_ns  # used solely as cache invalidation key
+    return metrics.ModelResults(filepath=filepath_str)
+
+
+def load_model_results() -> metrics.ModelResults:
+    """
+    Load ``FILES_PATH / 'result' / 'model_results.json'`` using an LRU cache.
+
+    Returns
+    -------
+    model_results : metrics.ModelResults
+        Loaded model results object.
+
+    """
+    filepath = (helpers.FILES_PATH / "result" / "model_results.json").resolve()
+    if not filepath.is_file():
+        raise FileNotFoundError("model_results.json not found.")
+    return _load_model_results_cached(str(filepath), filepath.stat().st_mtime_ns)
+
+
 def write_config(
     config: dict[str, Any], dash_config_path: str = helpers.DASH_CONFIG_PATH
 ) -> None:
@@ -1495,6 +1557,7 @@ def flatten_columns(
         }
         df = df.rename(rename_dict)
     else:  # pandas
+        df = df.copy()
         columns = df.columns
         new_columns = []
         for col in columns:
