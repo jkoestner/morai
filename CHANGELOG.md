@@ -20,6 +20,7 @@
 - minor neural fix when using batch parameter.
   mean to be overall mean instead of mean of batches in `neural`
 - fix unauthenticated code execution, closes (#12)
+- additional security hardening
 
 ## [0.3.5](https://github.com/jkoestner/morai/tree/v0.3.5)
 
