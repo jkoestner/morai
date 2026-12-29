@@ -838,29 +838,40 @@ def estimate_sigma(
     method: str = "phi",
     detrend: bool = False,
     conf_level: float = 0.95,
+    scale_ae: bool = True,
 ) -> dict:
     """
-    Estimate sigma using a "phi" or "subtraction" method.
+    Estimate between-group volatility (sigma) using a weighted moment estimator.
 
     Sigma can be used in a component formula to calculate total_variance
-    (similar to the negative binomial variance). One caveat with using this is
-    that the expected^2 will have to be grouped and cannot be added at a
-    seriatim level.
+    (similar to the negative binomial variance).
+    One caveat with using this is that the expected^2 will have to be grouped
+    and cannot be added at a seriatim level.
 
-    total_variance = process_variance + sigma^2 * expected^2
+        total_variance = process_variance + sigma^2 * expected^2
 
-    subtraction method - same as (total_variance - process_variance)/ expecteds^2
-    total_variance = [(actuals - expecteds)^2 * (rows / degrees_of_freedom)]
-    phi = total_variance / process_variance
-    mu_bar = expecteds^2 / process_variance
+    Both `"phi"` and `"subtraction"` use the same moment-matching framework and
+    only differ in the group weights `w_i`:
+        phi     = sum(w_i * (actuals - expecteds)^2) / process_total
+        mu_bar  = between_total / process_total
+        sigma^2 = max(0, (phi - 1) / mu_bar)
 
-    phi method:
-    phi = ((actuals - expecteds)^2 / process_variance) / degrees_of_freedom
-        = pearson_chi / degrees_of_freedom
-    mu_bar = (expecteds^2 / process_variance)
+    where the totals are what the weighted squared residuals are expected to be:
+        process_total = sum(k_i * process_variance)
+        between_total = sum(k_i * expecteds^2)
 
-    sigma squared:
-    sigma^2 = (phi - 1) / mu_bar
+    `k_i` is how much of group i's variance is left in the residuals. The A/E is
+    fitted from the same groups, so a large group pulls the A/E towards itself and
+    shrinks its own residual. Without this, sigma is underestimated when group
+    sizes are uneven.
+
+    phi method (`w_i = 1 / process_variance`):
+        when process_variance is proportional to expecteds, process_total is the
+        degrees_of_freedom and phi = pearson_chi / degrees_of_freedom
+
+    subtraction method (`w_i = 1`):
+        larger groups have more weight
+        can be reduced to (total_variance - process_variance) / sum(expecteds^2)
 
     It is expected that there will be a naming convention for
     actuals, exposures, expecteds, and variances.
@@ -868,18 +879,6 @@ def estimate_sigma(
         - actual_<suffix>
         - expected_<assumption>_<suffix>
         - variance_<assumption>_<suffix>
-
-
-    Notes
-    -----
-    - the ae_total scalar centers the expecteds to get variance (assuming estimate
-      was accurate in total). Excluding the scalar would bucket the "miss" in
-      variance, inflating sigma^2 by roughly (ae_total - 1)^2 which would be
-      additive.
-    - the two methods differ only in weighting, and "phi" is peferred due to
-      weighting more evenly, when sizes are different. "subtraction" weights
-      groups by size. "phi" weights each group's deviation by that group's own
-      process variance, so groups of very different size contribute more evenly.
 
     Parameters
     ----------
@@ -899,6 +898,8 @@ def estimate_sigma(
         dispersion.
     conf_level : float, default 0.95
         Confidence level for the interval on phi / sigma.
+    scale_ae : bool, default True
+        Whether to scale the expecteds by the overall actual/expected ratio.
 
     Returns
     -------
@@ -909,6 +910,16 @@ def estimate_sigma(
             Confidence intervals of sigma
         phi : float
             Phi of the `group_col`
+
+    Notes
+    -----
+    - the ae_total scalar centers the expecteds, so sigma measures the variation
+      between groups and not the overall miss. Without it, a consistent miss is
+      treated as volatility, adding roughly (ae_total - 1)^2 to sigma^2. Sigma is
+      relative to expected * ae_total, so apply the same scalar when using it.
+    - the two methods differ only in weighting, and "phi" is peferred due to
+      weighting more evenly, when sizes are different. "subtraction" weights
+      groups by size.
 
     References
     ----------
@@ -935,7 +946,7 @@ def estimate_sigma(
         raise ValueError(
             f"Missing columns: {', '.join(missing_cols)} in the DataFrame."
         )
-    if conf_level is not None and not 0 < conf_level < 1:
+    if not 0 < conf_level < 1:
         raise ValueError(f"conf_level must be between 0 and 1, got {conf_level}.")
     if method not in ("subtraction", "phi"):
         raise ValueError(
@@ -952,7 +963,10 @@ def estimate_sigma(
 
     # degrees of freedom
     # ae_total is estimated and a slope if detrending
-    degrees_of_freedom = rows - 2 if detrend else rows - 1
+    if detrend:
+        degrees_of_freedom = rows - 2
+    else:
+        degrees_of_freedom = rows - 1 if scale_ae else rows
     if degrees_of_freedom < 2:
         raise ValueError(
             f"degrees_of_freedom: `{degrees_of_freedom}`, need at least 2."
@@ -961,32 +975,33 @@ def estimate_sigma(
         raise ValueError(f"Column '{expected_col}' has non-positive group totals.")
 
     # calculate ae
-    ae_total = actuals.sum() / expecteds.sum()
+    ae_total = actuals.sum() / expecteds.sum() if scale_ae else 1.0
     trend_slope = None
     if detrend:
         x = np.arange(rows)
         slope, intercept = np.polyfit(x, actuals / expecteds, deg=1)
         trend_slope = slope
         ae_fit = intercept + slope * x
+        design = np.column_stack([np.ones(rows), x])
+        fit_weights = design @ np.linalg.pinv(design)
     else:
         ae_fit = np.full(rows, ae_total)
+        share = expecteds / expecteds.sum() if scale_ae else np.zeros(rows)
+        fit_weights = np.tile(share, (rows, 1))
     expecteds_scaled = ae_fit * expecteds
     variances_scaled = ae_fit * variances
-    process_variance_scaled = variances_scaled.sum()
-    sum_expecteds_squared = (expecteds_scaled**2).sum()
+
+    # calculate how much of each group's variance is left in the residuals
+    # which is used to weight the squared residuals to calculate phi and mu_bar
+    weights = 1 / variances_scaled if method == "phi" else np.ones(rows)
+    residual_weights = np.eye(rows) - fit_weights
+    variance_left = (weights * expecteds**2) @ residual_weights**2 / expecteds**2
+    process_total = (variance_left * variances_scaled).sum()
+    between_total = (variance_left * expecteds_scaled**2).sum()
 
     # calculate phi
-    if method == "subtraction":
-        total_variance = ((actuals - expecteds_scaled) ** 2).sum() * (
-            rows / (degrees_of_freedom)
-        )  # adjust for degrees of freedom
-        phi = total_variance / process_variance_scaled
-        mu_bar = sum_expecteds_squared / process_variance_scaled  # size-weighted
-    else:
-        phi = (
-            (actuals - expecteds_scaled) ** 2 / variances_scaled
-        ).sum() / degrees_of_freedom
-        mu_bar = (expecteds_scaled**2 / variances_scaled).mean()  # mean
+    phi = (weights * (actuals - expecteds_scaled) ** 2).sum() / process_total
+    mu_bar = between_total / process_total
 
     # calculate sigma
     def phi_to_sigma_squared(p: float) -> float:
@@ -1007,7 +1022,7 @@ def estimate_sigma(
     )
 
     # logging
-    logger.info(f"estimated sigma using: `{method}`")
+    logger.info(f"estimated sigma using: `{method}`, detrend: `{detrend}`")
     logger.info(f"estimated sigma: (`{sigma:.4f}`)")
     logger.info(
         f"`{conf_level:.0%}` confidence intervals "
@@ -1040,6 +1055,7 @@ def calc_component_variance(
     suffix: str,
     groupby_cols: list[str],
     component_dict: dict,
+    scale_ae: bool = True,
 ) -> pd.DataFrame:
     """
     Calculate the component variance for a rate based on the process variance and sigma.
@@ -1073,24 +1089,42 @@ def calc_component_variance(
     groupby_cols : list[str]
         List of columns to group by
     component_dict : dict
-        Dict of extra variance components.
+        Configuration dictionary specifying the centering scalar and shock
+        components:
             {
                 "ae_total": {"ae_total": <ae_total> # estimated A/E total},
                 "components": {
                     "<component_name>": {
-                            "sigma": <sigma> # estimated sigma
-                            "group_cols": <group_cols> # columns forthe component grain
+                        "sigma": float,               # from estimate_sigma()
+                        "group_cols": str | list[str] # shock grain columns
                         }
                 }
             }
+    scale_ae : bool, default True
+        Whether to scale the variance by the A/E total. This is needed to match
+        the units that were used to estimate sigma.
 
     Returns
     -------
     variance_df : pd.DataFrame
         DataFrame with the variance calculations, including:
-            - expected_col, variance_process, actual_col
-            - variance_total
-            - variance_component_<name> for every component
+            - expected_<assumption>_<suffix>, actual_<suffix>
+            - variance_process_<suffix>
+            - variance_component_<name>_<suffix> for each shock component
+            - variance_total_<suffix>
+
+    Notes
+    -----
+    - **Non-additivity across rows:** `variance_total` is valid for each
+      output row individually, but cannot be summed across rows if those rows
+      share a common shock group (summing variances ignores cross-row
+      covariance and understates total variance). Re-run this function at the
+      coarser ``groupby_cols`` instead.
+    - **Unit alignment:** ``ae_total`` scales both process variance and
+      component expecteds so they match the centered basis on which ``sigma``
+      was estimated in :func:`estimate_sigma`.
+    - **Independence assumption:** Shock components are treated as mutually
+      independent, so their variance contributions are added directly.
 
     """
     # default columns
@@ -1101,7 +1135,9 @@ def calc_component_variance(
     # initialize
     required_sum_cols = [expected_col, variance_col, actual_col]
     cols_to_check = required_sum_cols + groupby_cols
-    ae_total = component_dict.get("ae_total", {}).get("ae_total", 1.0)
+    ae_total = (
+        1.0 if not scale_ae else component_dict.get("ae_total", {}).get("ae_total", 1.0)
+    )
     shock_components = component_dict.get("components", {})
 
     # get shock columns
@@ -1129,20 +1165,18 @@ def calc_component_variance(
         )
 
     # groupby and sum
+    logger.info(f"calculating component_variance, grouped by: `{groupby_cols}`")
     variance_df = seriatim_df.groupby(groupby_cols, observed=True)[
         required_sum_cols
     ].sum()
-    variance_df[f"variance_process_{suffix}"] = variance_df[variance_col]
-
-    logger.info(f"calculated component_variance, grouped by: `{groupby_cols}`")
-    logger.info(f"shock_components: `{list(shock_components.keys())}`")
-
     # scale variance by A/E total
     logger.info(f"scaling variance by A/E total: `{ae_total:.2f}`")
-    variance_df[f"variance_total_{suffix}"] = variance_df[variance_col] * ae_total
+    variance_df[f"variance_process_{suffix}"] = variance_df[variance_col] * ae_total
 
     # calculate total variance by computing each component variance and
     # adding to the total variance
+    variance_df[f"variance_total_{suffix}"] = variance_df[f"variance_process_{suffix}"]
+    logger.info(f"shock_components: `{list(shock_components.keys())}`")
     for name, component in shock_components.items():
         sigma = component["sigma"]
 
@@ -1153,10 +1187,9 @@ def calc_component_variance(
             else list(component_group_cols)
         )
 
+        groupby_keys = list(dict.fromkeys(groupby_cols + component_group_cols))
         means = (
-            seriatim_df.groupby(groupby_cols + component_group_cols, observed=True)[
-                expected_col
-            ].sum()
+            seriatim_df.groupby(groupby_keys, observed=True)[expected_col].sum()
             * ae_total
         )
 
