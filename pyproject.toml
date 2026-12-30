@@ -14,26 +14,25 @@ requires-python = '>=3.12'
 dependencies = [
     "arrow>=1.4.0",
     "colorama>=0.4.6",
-    "duckdb>=1.5.5",
-    "fastexcel>=0.20.2",                # only for polars
+    "duckdb>=2.0.1",
+    "fastexcel>=0.22.0",                # only for polars
     "ipywidgets>=8.1.8",
     "joblib>=1.5.3",
-    "jupyterlab>=4.6.3",
+    "jupyterlab>=4.7.0",
     "numpy>=2.5.2",
     "openpyxl>=3.1.5",
-    "pandas>=3.0.5",
-    "plotly>=6.9.0",
-    "polars>=1.43.2",
-    "pyarrow>=25.0.1",
-    "pymort>=2.0.1",
-    "scikit-learn>=1.9.0",              # h-statistic available in https://github.com/scikit-learn/scikit-learn/pull/28375
+    "pandas>=3.1.2",
+    "plotly>=7.3.0",
+    "polars>=2.2.0",
+    "pyarrow>=27.0.0",
+    "scikit-learn>=1.10.0",              # h-statistic available in https://github.com/scikit-learn/scikit-learn/pull/28375
     "seaborn>=0.13.2",
     "shap>=0.52.0",
     "statsmodels>=0.14.6",
-    "tqdm>=4.70.0",
+    "tqdm>=4.70.2",
 
     # dashboard
-    "dash>=4.4.1",                      # only for dash
+    "dash>=4.5.2",                      # only for dash
     "dash-ag-grid>=35.3.0",             # only for dash
     "dash-bootstrap-components>=2.0.4", # only for dash
     # dash-extensions relies on dash 3.3.0 until Wildcard is fixed

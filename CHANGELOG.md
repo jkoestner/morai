@@ -10,6 +10,7 @@
   - estimate sigma
   - dispersion and distribution parameters for `calculate_variance`
 - add a accumulated local effects (ALE) function in `charters`
+- build mort.soa.org parser and remove pymort
 
 **Documentation**
 - update tests

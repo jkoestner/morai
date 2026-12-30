@@ -19,24 +19,21 @@ import itertools
 import operator
 import re
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, ClassVar
+from typing import Any, ClassVar
 
 import numpy as np
 import pandas as pd
 import polars as pl
-import pymort
 import yaml
 
 from morai.forecast import preprocessors
+from morai.integrations import soa
 from morai.models import core
 from morai.utils import custom_logger, helpers
 from morai.utils.custom_logger import suppress_logs
 from morai.utils.helpers import check_merge
 
 logger = custom_logger.setup_logging(__name__)
-
-if TYPE_CHECKING:
-    from xml.etree.ElementTree import Element
 
 
 class RateTable:
@@ -582,24 +579,24 @@ class MortTable(RateTable):
 
         return mort_table
 
-    def get_soa_xml(self, table_id: int) -> Any:
+    def get_soa_xml(self, table_id: int) -> soa.MortXML:
         """
-        Get the soa xml object.
+        Get the SOA XTbML object for a table ID.
 
-        This is a wrapper for pymort.MortXML.from_id.
+        This is a wrapper for ``morai.integrations.soa.MortXML.from_id``.
 
         Parameters
         ----------
         table_id : int
-            The table id.
+            The SOA table identity integer.
 
         Returns
         -------
-        soa_xml : pymort.MortXML
-            an xml object from pymort.
+        soa_xml : soa.MortXML
+            Parsed SOA mortality table XML object.
 
         """
-        soa_xml = pymort.MortXML.from_id(table_id)
+        soa_xml = soa.MortXML.from_id(table_id)
         return soa_xml
 
     # ------------------------------------------------------------------ #
@@ -723,15 +720,15 @@ class MortTable(RateTable):
     # ------------------------------------------------------------------ #
 
     def _process_soa_table(
-        self, soa_xml: Element, table_index: int, is_select: bool
+        self, soa_xml: soa.MortXML, table_index: int, is_select: bool
     ) -> tuple[Any, Any, Any | None]:
         """
         Gather the metadata from the soa table.
 
         Parameters
         ----------
-        soa_xml : xml object
-            xml objects that comes from mort.soa.org.
+        soa_xml : soa.MortXML
+            Parsed XTbML object from mort.soa.org.
         table_index : int
             The table index.
         is_select : bool
@@ -739,27 +736,27 @@ class MortTable(RateTable):
 
         Returns
         -------
-        soa_table : pymort.MortXML
-            an xml object from pymort.
+        soa_table : pd.DataFrame
+            Rate table DataFrame with standardized age column.
         select_period : int | None
             The select period.
         min_age : int | None
             The minimum age.
 
         """
-        soa_table = soa_xml.Tables[table_index].Values.reset_index()  # type: ignore[attr-defined]
+        soa_table = soa_xml.Tables[table_index].Values.reset_index()
         soa_table.columns = soa_table.columns.str.lower()
 
         if table_index == 0 and is_select:
             soa_table = soa_table.rename(columns={"age": "issue_age"})
             select_period = (
-                soa_xml.Tables[table_index].MetaData.AxisDefs[1].MaxScaleValue  # type: ignore[attr-defined]
+                soa_xml.Tables[table_index].MetaData.AxisDefs[1].MaxScaleValue
             )
             min_age = None
         elif table_index == 1 and is_select:
             soa_table = soa_table.rename(columns={"age": "attained_age"})
             select_period = None
-            min_age = soa_xml.Tables[1].MetaData.AxisDefs[0].MinScaleValue  # type: ignore[attr-defined]
+            min_age = soa_xml.Tables[1].MetaData.AxisDefs[0].MinScaleValue
         else:
             soa_table = soa_table.rename(columns={"age": "attained_age"})
             select_period = None

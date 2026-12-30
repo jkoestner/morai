@@ -15,7 +15,7 @@ import psutil
 from dash_extensions.enrich import html
 
 from morai.dashboard.utils import dashboard_helper as dh
-from morai.integrations import cdc
+from morai.integrations import cdc, soa
 from morai.utils import config_helper, custom_logger
 
 logger = custom_logger.setup_logging(__name__)
@@ -41,6 +41,16 @@ _CACHED_FUNCTIONS: list[Any] = [
         "_load_model_results_cached",
         "morai.dashboard.utils.dashboard_helper",
         dh._load_model_results_cached,
+    ),
+    (
+        "_load_soa_xml_cached",
+        "morai.integrations.soa",
+        soa._load_soa_xml_cached,
+    ),
+    (
+        "_load_catalog_cached",
+        "morai.integrations.soa",
+        soa._load_catalog_cached,
     ),
 ]
 
