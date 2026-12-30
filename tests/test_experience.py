@@ -1799,3 +1799,180 @@ def test_confidence_intervals() -> None:
     assert np.allclose(upper_95, expecteds + 1.959964 * check_sd)
     assert np.allclose(lower_90, expecteds - 1.644854 * check_sd)
     assert np.allclose(upper_90, expecteds + 1.644854 * check_sd)
+
+
+def test_summarize_study() -> None:
+    """Tests the study summary with and without component variance."""
+    # totals by year, used to calculate the checks
+    year_df = variance_study_df.groupby("year")[
+        ["actual_cnt", "expected_base_cnt", "variance_base_cnt"]
+    ].sum()
+    actuals = year_df["actual_cnt"].to_numpy()
+    expecteds = year_df["expected_base_cnt"].to_numpy()
+    variances = year_df["variance_base_cnt"].to_numpy()
+
+    # calculate sigma
+    sigma_dict_phi = experience.estimate_sigma(
+        df=variance_study_df,
+        assumption="base",
+        suffix="cnt",
+        group_col="year",
+        method="phi",
+    )
+
+    # summarize study with component variance
+    summary_df = experience.summarize_study(
+        study_df=variance_study_df,
+        groupby_cols=["year"],
+        assumptions=["base"],
+        suffixes=["cnt"],
+        ratios=["ae", "ao"],
+        confidence_level=0.95,
+        component_dicts={
+            "component_cnt": {
+                "ae_total": sigma_dict_phi,
+                "components": {"flu": sigma_dict_phi},
+            }
+        },
+    )
+    # summarize study without component variance
+    summary_process_df = experience.summarize_study(
+        study_df=variance_study_df,
+        groupby_cols=["year"],
+        assumptions=["base"],
+        suffixes=["cnt"],
+        ratios=["ae"],
+        confidence_level=0.95,
+    )
+    summary_df = summary_df.sort_values("year")
+    summary_process_df = summary_process_df.sort_values("year")
+
+    # calculate expected ratios, mortality is 10% so exposure is expected / 0.10
+    check_ae = actuals / expecteds
+    check_ao = actuals / (expecteds / 0.10)
+
+    # calculate expected variance
+    # total_variance = process_variance * A/E + sigma^2 * (expected * A/E)^2
+    ae_total = sigma_dict_phi["ae_total"]
+    sigma = sigma_dict_phi["sigma"]
+    check_variance = variances * ae_total + sigma**2 * (expecteds * ae_total) ** 2
+
+    # confidence intervals are around an A/E of 1.0
+    check_margin = 1.96 * np.sqrt(check_variance) / expecteds
+    check_margin_process = 1.96 * np.sqrt(variances) / expecteds
+
+    assert summary_df["year"].tolist() == list(range(2010, 2020))
+    assert np.allclose(summary_df["actual_cnt"], actuals)
+    assert np.allclose(summary_df["expected_base_cnt"], expecteds)
+    assert np.allclose(summary_df["ae_base_cnt"], check_ae)
+    assert np.allclose(summary_df["ao_cnt"], check_ao)
+
+    # with component variance
+    assert np.allclose(summary_df["variance_base_cnt"], check_variance)
+    assert np.allclose(summary_df["ci_lower_ae_base_cnt"], 1 - check_margin)
+    assert np.allclose(summary_df["ci_upper_ae_base_cnt"], 1 + check_margin)
+
+    # without component variance, only the process variance is used
+    assert np.allclose(summary_process_df["variance_base_cnt"], variances)
+    assert np.allclose(
+        summary_process_df["ci_lower_ae_base_cnt"], 1 - check_margin_process
+    )
+    assert np.allclose(
+        summary_process_df["ci_upper_ae_base_cnt"], 1 + check_margin_process
+    )
+
+
+def test_calc_moments() -> None:
+    """Tests the moments of a binomial distribution."""
+    # create test dataframe
+    columns = ["rate", "exposure", "amount"]
+    rows = [
+        # rate, exposure, amount
+        (0.10, 1.0, 100.0),
+        (0.20, 0.5, 200.0),
+        (0.30, 1.0, 50.0),
+    ]
+    test_df = pd.DataFrame(rows, columns=columns)
+
+    # calculate moments
+    moments_cnt_df = experience.calc_moments(
+        seriatim_df=test_df.copy(),
+        rate_col="rate",
+        exposure_col="exposure",
+    )
+    moments_amt_df = experience.calc_moments(
+        seriatim_df=test_df.copy(),
+        rate_col="rate",
+        exposure_col="exposure",
+        amount_col="amount",
+        sffx="amt",
+    )
+
+    # mean = amount * exposure * rate
+    check_amt_mean = [
+        100 * 1.0 * 0.10,
+        200 * 0.5 * 0.20,
+        50 * 1.0 * 0.30,
+    ]
+    # variance = amount^2 * exposure * rate * (1 - rate)
+    check_amt_variance = [
+        100**2 * 1.0 * 0.10 * 0.90,
+        200**2 * 0.5 * 0.20 * 0.80,
+        50**2 * 1.0 * 0.30 * 0.70,
+    ]
+    # third central moment = amount^3 * exposure * rate * (1 - rate) * (1 - 2 * rate)
+    check_amt_third = [
+        100**3 * 1.0 * 0.10 * 0.90 * 0.80,
+        200**3 * 0.5 * 0.20 * 0.80 * 0.60,
+        50**3 * 1.0 * 0.30 * 0.70 * 0.40,
+    ]
+
+    # combine the moments
+    variance = moments_amt_df["moment_amt_2_p1"] - moments_amt_df["moment_amt_2_p2"]
+    third = (
+        moments_amt_df["moment_amt_3_p1"]
+        - 3 * moments_amt_df["moment_amt_3_p2"]
+        + 2 * moments_amt_df["moment_amt_3_p3"]
+    )
+
+    # count checks
+    assert np.allclose(moments_cnt_df["moment_1"], [0.10, 0.10, 0.30])
+    assert np.allclose(moments_cnt_df["moment_2_p2"], [0.01, 0.02, 0.09])
+    assert np.allclose(moments_cnt_df["moment_3_p3"], [0.001, 0.004, 0.027])
+
+    # amount checks
+    assert np.allclose(moments_amt_df["moment_amt_1"], check_amt_mean)
+    assert np.allclose(variance, check_amt_variance)
+    assert np.allclose(third, check_amt_third)
+
+
+def test_calc_qx_exp_ae() -> None:
+    """Tests the rate, expected, and A/E from the model predictions."""
+    # create test dataframe
+    columns = ["exposure", "actual"]
+    rows = [
+        # exposure, actual
+        (100.0, 12.0),
+        (200.0, 30.0),
+        (0.0, 0.0),  # no exposure
+        (50.0, 1.0),  # prediction is 0
+    ]
+    test_df = pd.DataFrame(rows, columns=columns)
+    predictions = pd.Series([0.10, 0.20, 0.10, 0.0])
+
+    # calculate qx, expected, and ae
+    model_df = experience.calc_qx_exp_ae(
+        model_data=test_df,
+        predictions=predictions,
+        model_name="glm",
+        exposure_col="exposure",
+        actual_col="actual",
+    )
+
+    # A/E is 0 with no exposure and missing when the expected is 0
+    check_exp = [10.0, 40.0, 0.0, 0.0]
+    check_ae = [1.2, 0.75, np.nan, np.nan]
+
+    assert np.allclose(model_df["qx_glm"], predictions)
+    assert np.allclose(model_df["exp_glm"], check_exp)
+    assert np.allclose(model_df["ae_glm"], check_ae, equal_nan=True)
