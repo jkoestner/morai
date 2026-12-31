@@ -14,6 +14,7 @@ from dash_extensions.enrich import (
 )
 
 from morai.dashboard.components import sidebars
+from morai.dashboard.utils import dashboard_helper as dh
 from morai.experience import charters
 from morai.utils import custom_logger
 
@@ -230,10 +231,15 @@ def set_active_link(hash, href):
     [Input("url", "pathname")],
     [State("store-dataset", "data"), State("store-config", "data")],
 )
-def update_charts(pathname, dataset, config):
+def update_charts(pathname, dataset_name, config):
     """Update charts when page is loaded."""
-    if pathname != "/explore" or dataset is None:
+    if pathname != "/explore" or not dataset_name or config is None:
         raise dash.exceptions.PreventUpdate
+    try:
+        config = dh.get_trusted_config(config)
+        dataset = dh.load_dataset(config)
+    except (ValueError, FileNotFoundError) as err:
+        raise dash.exceptions.PreventUpdate from err
     logger.debug("update explore charts")
     config_dataset = config["datasets"][config["general"]["dataset"]]
     features = config_dataset["columns"]["features"]
@@ -305,9 +311,13 @@ def update_dataset_description(pathname, config):
     filename = "No dataset loaded"
     description = "No dataset loaded"
     if config is not None:
-        config_dataset = config["datasets"][config["general"]["dataset"]]
-        filename = f"{config_dataset['filename']}"
-        description = f"{config_dataset['description']}"
+        try:
+            config = dh.get_trusted_config(config)
+            config_dataset = config["datasets"][config["general"]["dataset"]]
+            filename = f"{config_dataset['filename']}"
+            description = f"{config_dataset['description']}"
+        except ValueError:
+            pass
 
     div_description = html.Div(
         html.P(

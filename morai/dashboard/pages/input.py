@@ -1,18 +1,16 @@
 """
 Data Input dashboard.
 
-Uses Serverside for storing the dataset as it is too large to store in browser.
+Loads and validates the active dataset selection on the server.
 """
 
 import json
 
 import dash_bootstrap_components as dbc
 import dash_extensions.enrich as dash
-import polars as pl
 from dash_extensions.enrich import (
     Input,
     Output,
-    Serverside,
     State,
     callback,
     dcc,
@@ -23,10 +21,17 @@ from morai.dashboard.utils import dashboard_helper as dh
 from morai.utils import custom_logger, helpers
 
 logger = custom_logger.setup_logging(__name__)
-# `enable_string_cache` helps with categorical type values
-pl.enable_string_cache()
 
-dash.register_page(__name__, path="/", title="morai - Input", order=0)
+dash.register_page(
+    __name__,
+    path="/",
+    title="morai - Input",
+    description=(
+        "Morai: open-source actuarial analytics for mortality and long-term care "
+        "experience studies, statistical modeling, credibility, and rate tables."
+    ),
+    order=0,
+)
 
 
 #   _                            _
@@ -271,23 +276,19 @@ def load_config(n_clicks, dataset):
 
     try:
         logger.debug("load config")
-        config = dh.load_config()
-        if dataset is not None:
-            config["general"]["dataset"] = dataset
+        config = dh.get_trusted_config(dataset)
+        dataset_name = config["general"]["dataset"]
 
-        # load dataset
-        # only works with parquet, csv files
-        # could add more
+        # validate and warm server-side cached dataset
         logger.debug("load data")
-        config_dataset = config["datasets"][config["general"]["dataset"]]
-        file_path = helpers.FILES_PATH / "dataset" / config_dataset["filename"]
-        if file_path.suffix == ".parquet":
-            pl.enable_string_cache()
-            lzdf = pl.scan_parquet(file_path)
-        if file_path.suffix == ".csv":
-            lzdf = pl.read_csv(file_path)
+        dh.load_dataset(config)
 
-        return config, Serverside(lzdf, key=config["general"]["dataset"]), False, ""
+        return (
+            {"general": {"dataset": dataset_name}},
+            dataset_name,
+            False,
+            "",
+        )
 
     except Exception as e:
         logger.error(f"Error loading config: {e}")
@@ -305,6 +306,11 @@ def display_config(pathname, config):
     """Display the configuration file."""
     if pathname != "/" or config is None:
         raise dash.exceptions.PreventUpdate
+
+    try:
+        config = dh.get_trusted_config(config)
+    except ValueError as err:
+        raise dash.exceptions.PreventUpdate from err
 
     # display config
     logger.debug("display config")

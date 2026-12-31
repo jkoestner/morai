@@ -61,3 +61,12 @@ simple_glm_mi_col:
     mi_filename: simple_mi.csv
     mi_year_col: year
     mi_start_year: 2016
+basic_mortality:
+  rate: basic_mortality
+  description: mortality rate from the variance workbook
+  keys:
+    - year
+  type:
+    workbook:
+      filename: ../sample_experience_data_variance.xlsx
+      mult_table: False

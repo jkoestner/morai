@@ -17,8 +17,9 @@ with "standard font"
 import dash_bootstrap_components as dbc
 import dash_extensions.enrich as dash
 import dash_mantine_components as dmc
-from dash_extensions.enrich import DashProxy, ServersideOutputTransform, dcc, html
+from dash_extensions.enrich import DashProxy, dcc, html
 
+from morai import __version__
 from morai.dashboard.components import common_build
 from morai.utils import custom_logger
 
@@ -39,7 +40,6 @@ app = DashProxy(
         dbc.themes.FLATLY,
         "https://use.fontawesome.com/releases/v5.15.4/css/all.css",
     ],
-    transforms=[ServersideOutputTransform()],
 )
 server = app.server
 app.config.suppress_callback_exceptions = True
@@ -58,6 +58,13 @@ app.index_string = """
         {%css%}
     </head>
     <body>
+        <noscript>
+            <h1>Morai - Actuarial Mortality Analytics</h1>
+            <p>Dashboard for the open-source morai Python library: mortality and
+            long-term care experience studies, statistical modeling, credibility
+            analysis, and mortality rate tables.
+            Source: <a href="https://github.com/jkoestner/morai">github.com/jkoestner/morai</a></p>
+        </noscript>
         {%app_entry%}
         <footer>
             {%config%}
@@ -97,6 +104,11 @@ navbar = dbc.Navbar(
                                 href="https://github.com/jkoestner/morai",
                                 target="_blank",
                                 className="ms-2",
+                            ),
+                            html.Span(
+                                f"v{__version__}",
+                                title="morai version",
+                                className="ms-2 small text-white-50",
                             ),
                         ],
                         style={
@@ -167,4 +179,5 @@ def toggle_navbar_collapse(n: int, is_open: bool) -> bool:
 
 if __name__ == "__main__":
     custom_logger.set_log_level("DEBUG", module_prefix="pages")
-    app.run(debug=True, host="0.0.0.0")
+    # debug mode enables the Werkzeug debugger, so only bind to localhost
+    app.run(debug=True, host="127.0.0.1")

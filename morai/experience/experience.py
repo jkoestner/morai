@@ -181,6 +181,7 @@ def format_study_df(
 
     """
     shape_before = df.shape
+    df = df.copy()
     # default column names
     termination_date_col = "termination_date"
     termination_reason_col = "termination_reason"
@@ -251,13 +252,10 @@ def format_study_df(
         # create new columns
         _df_period[bos_date_col] = study_period[0]
         _df_period[eos_date_col] = study_period[1]
-        _df_period[anniversary_date_col] = pd.to_datetime(
-            {
-                "year": _df_period[bos_date_col].dt.year,
-                "month": _df_period[issue_date_col].dt.month,
-                "day": _df_period[issue_date_col].dt.day,
-            },
-            errors="coerce",
+        _df_period[anniversary_date_col] = _date_from_parts(
+            _df_period[bos_date_col].dt.year,
+            _df_period[issue_date_col].dt.month,
+            _df_period[issue_date_col].dt.day,
         )
 
         # remove policies that will have zero exposure for the year
@@ -440,21 +438,16 @@ def calc_exposures(
     logger.info(f"study decrement: `{study_decrement}`")
 
     # creating temporary series for calculations
-    next_anniversary = pd.to_datetime(
-        {
-            "year": study_df[anniversary_date_col].dt.year + 1,
-            "month": study_df[issue_date_col].dt.month,
-            "day": study_df[issue_date_col].dt.day,
-        },
-        errors="coerce",
+    next_anniversary = _date_from_parts(
+        study_df[anniversary_date_col].dt.year + 1,
+        study_df[issue_date_col].dt.month,
+        study_df[issue_date_col].dt.day,
     )
-    prior_anniversary = pd.to_datetime(
-        {
-            "year": study_df[anniversary_date_col].dt.year - 1,
-            "month": study_df[issue_date_col].dt.month,
-            "day": study_df[issue_date_col].dt.day,
-        },
-        errors="coerce",
+
+    prior_anniversary = _date_from_parts(
+        study_df[anniversary_date_col].dt.year - 1,
+        study_df[issue_date_col].dt.month,
+        study_df[issue_date_col].dt.day,
     )
     is_before = study_df["anniversary_position"] == "before"
     is_decrement = study_df[termination_reason_col] == study_decrement
@@ -624,7 +617,7 @@ def calc_exposures(
     if idx_col:
         grouped_exposure = (
             study_df.assign(exposure=exposures.values)
-            .groupby(["id", "policy_dur"], observed=True, sort=False)["exposure"]
+            .groupby([idx_col, "policy_dur"], observed=True, sort=False)["exposure"]
             .sum()
             .reset_index()
         )
@@ -662,6 +655,8 @@ def calc_actuals(
         Decrement under study, for example "death".
     mapping : dict, optional default=None
         Mapping for the column names if they differ from the expected column names.
+        expected names are [termination_date, termination_reason,
+        anniversary_date, bos_date, eos_date].
 
     Returns
     -------
@@ -677,6 +672,7 @@ def calc_actuals(
     anniversary_date_col = "anniversary_date"
     bos_date_col = "bos_date"
     eos_date_col = "eos_date"
+    anniversary_position_col = "anniversary_position"
 
     # handle mapping
     if mapping:
@@ -687,6 +683,25 @@ def calc_actuals(
         anniversary_date_col = mapping.get("anniversary_date", anniversary_date_col)
         bos_date_col = mapping.get("bos_date", bos_date_col)
         eos_date_col = mapping.get("eos_date", eos_date_col)
+        anniversary_position_col = mapping.get(
+            "anniversary_position", anniversary_position_col
+        )
+
+    # check required columns exist
+    required_cols = {
+        termination_date_col,
+        termination_reason_col,
+        anniversary_date_col,
+        bos_date_col,
+        eos_date_col,
+        anniversary_position_col,
+    }
+    missing_cols = [col for col in required_cols if col not in study_df.columns]
+    if missing_cols:
+        raise KeyError(
+            f"calc_actuals missing required columns: {missing_cols}. "
+            f"Dataframe has columns: {list(study_df.columns)}"
+        )
 
     logger.info("getting actuals...")
 
@@ -698,11 +713,11 @@ def calc_actuals(
         & (study_df[termination_date_col] <= study_df[eos_date_col])
         & (
             (
-                (study_df["anniversary_position"] == "before")
+                (study_df[anniversary_position_col] == "before")
                 & (study_df[termination_date_col] < study_df[anniversary_date_col])
             )
             | (
-                (study_df["anniversary_position"] == "on_after")
+                (study_df[anniversary_position_col] == "on_after")
                 & (study_df[termination_date_col] >= study_df[anniversary_date_col])
             )
         )
@@ -718,11 +733,17 @@ def calc_variance(
     rate_col: str,
     exposure_col: str,
     amount_col: str | None = None,
+    distribution: str = "binomial",
+    dispersion: float = 1.0,
 ) -> pd.Series:
     """
-    Calculate the variance of a binomial distribution.
+    Calculate the process variance of a distribution.
 
-    variance = amount^2 * exposure * rate * (1 - rate)
+    The variance is calculated based on the distribution type (binomial or poisson)
+    and the provided rate, exposure, and amount.
+
+    binomial: variance = dispersion * amount^2 * exposure * rate * (1 - rate)
+    poisson:  variance = dispersion * amount^2 * exposure * rate
 
     Notes
     -----
@@ -743,6 +764,10 @@ def calc_variance(
         Column name of the exposure, should be between 0 and 1.
     amount_col : str, optional
         Column name of the face amount.
+    distribution : str, default "binomial"
+        Process distribution: "binomial" or "poisson".
+    dispersion : float, default 1.0
+        Overdispersion multiplier
 
     Returns
     -------
@@ -757,23 +782,441 @@ def calc_variance(
         required_cols.append(amount_col)
     missing_cols = [col for col in required_cols if col not in seriatim_df.columns]
     if missing_cols:
-        raise ValueError(
-            f"Missing columns: {', '.join(missing_cols)} in the DataFrame."
-        )
+        raise ValueError(f"Missing columns: {missing_cols} in the DataFrame.")
+
     # exposure should be between 0 and 1
     if not ((seriatim_df[exposure_col] >= 0) & (seriatim_df[exposure_col] <= 1)).all():
         logger.warning(f"Exposure column '{exposure_col}' has values outside of [0, 1]")
 
+    # rate should be between 0 and 1
+    if not ((seriatim_df[rate_col] >= 0) & (seriatim_df[rate_col] <= 1)).all():
+        raise ValueError(
+            f"Rate column '{rate_col}' has values outside of [0, 1]. "
+            f"Please check the rate column and ensure it is between 0 and 1."
+        )
+
+    # dispersion should be greater than or equal to 1
+    if dispersion < 1:
+        raise ValueError(
+            f"dispersion `{dispersion}` < 1 implies underdispersion, which is "
+            f"rarely used"
+        )
+
     # calculate the variance
     amount = 1 if amount_col is None else seriatim_df[amount_col]
-    variance = (
-        amount**2
-        * seriatim_df[exposure_col]
-        * seriatim_df[rate_col]
-        * (1 - seriatim_df[rate_col])
+    if distribution == "binomial":
+        variance = (
+            amount**2
+            * seriatim_df[exposure_col]
+            * seriatim_df[rate_col]
+            * (1 - seriatim_df[rate_col])
+        )
+    elif distribution == "poisson":
+        variance = amount**2 * seriatim_df[exposure_col] * seriatim_df[rate_col]
+    else:
+        raise ValueError(
+            f"distribution must be one of ['binomial', 'poisson'], "
+            f"got `{distribution}`."
+        )
+
+    # apply dispersion
+    variance = variance * dispersion
+
+    logger.info(
+        f"calculated process_variance using distribution: `{distribution}`, "
+        f"dispersion: `{dispersion}`"
     )
 
     return variance
+
+
+def estimate_sigma(
+    df: pd.DataFrame,
+    assumption: str,
+    suffix: str,
+    group_col: str,
+    method: str = "phi",
+    detrend: bool = False,
+    conf_level: float = 0.95,
+    scale_ae: bool = True,
+) -> dict:
+    """
+    Estimate between-group volatility (sigma) using a weighted moment estimator.
+
+    Sigma can be used in a component formula to calculate total_variance
+    (similar to the negative binomial variance).
+    One caveat with using this is that the expected^2 will have to be grouped
+    and cannot be added at a seriatim level.
+
+        total_variance = process_variance + sigma^2 * expected^2
+
+    Both `"phi"` and `"subtraction"` use the same moment-matching framework and
+    only differ in the group weights `w_i`:
+        phi     = sum(w_i * (actuals - expecteds)^2) / process_total
+        mu_bar  = between_total / process_total
+        sigma^2 = max(0, (phi - 1) / mu_bar)
+
+    where the totals are what the weighted squared residuals are expected to be:
+        process_total = sum(k_i * process_variance)
+        between_total = sum(k_i * expecteds^2)
+
+    `k_i` is how much of group i's variance is left in the residuals. The A/E is
+    fitted from the same groups, so a large group pulls the A/E towards itself and
+    shrinks its own residual. Without this, sigma is underestimated when group
+    sizes are uneven.
+
+    phi method (`w_i = 1 / process_variance`):
+        when process_variance is proportional to expecteds, process_total is the
+        degrees_of_freedom and phi = pearson_chi / degrees_of_freedom
+
+    subtraction method (`w_i = 1`):
+        larger groups have more weight
+        can be reduced to (total_variance - process_variance) / sum(expecteds^2)
+
+    It is expected that there will be a naming convention for
+    actuals, exposures, expecteds, and variances.
+      - naming convention:
+        - actual_<suffix>
+        - expected_<assumption>_<suffix>
+        - variance_<assumption>_<suffix>
+
+    Parameters
+    ----------
+    df : pd.DataFrame
+        Dataframe at any level
+    assumption : str
+        Assumption of the expected to use for the calculation
+    suffix : str
+        Suffix of columns to use for the calculation
+    group_col : str
+        Column to group on
+    method : str default "phi"
+        Method to estimate sigma
+        Options include "subtraction" or "phi"
+    detrend : bool, default False
+        Remove a fitted linear trend across groups before measuring
+        dispersion.
+    conf_level : float, default 0.95
+        Confidence level for the interval on phi / sigma.
+    scale_ae : bool, default True
+        Whether to scale the expecteds by the overall actual/expected ratio.
+
+    Returns
+    -------
+    dict
+        sigma : float
+            Sigma of the `group_col`
+        sigma_ci : tuple
+            Confidence intervals of sigma
+        phi : float
+            Phi of the `group_col`
+
+    Notes
+    -----
+    - the ae_total scalar centers the expecteds, so sigma measures the variation
+      between groups and not the overall miss. Without it, a consistent miss is
+      treated as volatility, adding roughly (ae_total - 1)^2 to sigma^2. Sigma is
+      relative to expected * ae_total, so apply the same scalar when using it.
+    - the two methods differ only in weighting, and "phi" is peferred due to
+      weighting more evenly, when sizes are different. "subtraction" weights
+      groups by size.
+
+    References
+    ----------
+    - https://en.wikipedia.org/wiki/Negative_binomial_distribution (section
+      Alternative parameterizations)
+      shows the variance formula for NB (u + alpha * u^2) in
+    - https://www.soa.org/globalassets/assets/files/edu/c-21-01.pdf (section 8-36)
+      total variance formula where total_variance = mean_of_process_variance +
+      variance_of_hypothetical_mean
+    - https://en.wikipedia.org/wiki/Law_of_total_variance
+      law of total variance
+    - https://grodri.github.io/glms/notes/overdispersion
+
+    """
+    # default columns
+    actual_col = f"actual_{suffix}"
+    expected_col = f"expected_{assumption}_{suffix}"
+    variance_col = f"variance_{assumption}_{suffix}"
+
+    # validations
+    required_cols = [actual_col, expected_col, variance_col, group_col]
+    missing_cols = [col for col in required_cols if col not in df.columns]
+    if missing_cols:
+        raise ValueError(
+            f"Missing columns: {', '.join(missing_cols)} in the DataFrame."
+        )
+    if not 0 < conf_level < 1:
+        raise ValueError(f"conf_level must be between 0 and 1, got {conf_level}.")
+    if method not in ("subtraction", "phi"):
+        raise ValueError(
+            f"Method `{method}` is not one of the options 'subtraction' or 'phi'."
+        )
+
+    # group data
+    cols = list(dict.fromkeys([actual_col, expected_col, variance_col]))
+    grouped_data = df.groupby(group_col, observed=True)[cols].sum().sort_index()
+    actuals = grouped_data[actual_col]
+    expecteds = grouped_data[expected_col]
+    variances = grouped_data[variance_col]
+    rows = len(grouped_data)
+
+    # degrees of freedom
+    # ae_total is estimated and a slope if detrending
+    if detrend:
+        degrees_of_freedom = rows - 2
+    else:
+        degrees_of_freedom = rows - 1 if scale_ae else rows
+    if degrees_of_freedom < 2:
+        raise ValueError(
+            f"degrees_of_freedom: `{degrees_of_freedom}`, need at least 2."
+        )
+    if (expecteds <= 0).any():
+        raise ValueError(f"Column '{expected_col}' has non-positive group totals.")
+
+    # calculate ae
+    ae_total = actuals.sum() / expecteds.sum() if scale_ae else 1.0
+    trend_slope = None
+    if detrend:
+        x = np.arange(rows)
+        slope, intercept = np.polyfit(x, actuals / expecteds, deg=1)
+        trend_slope = slope
+        ae_fit = intercept + slope * x
+        design = np.column_stack([np.ones(rows), x])
+        fit_weights = design @ np.linalg.pinv(design)
+    else:
+        ae_fit = np.full(rows, ae_total)
+        share = expecteds / expecteds.sum() if scale_ae else np.zeros(rows)
+        fit_weights = np.tile(share, (rows, 1))
+    expecteds_scaled = ae_fit * expecteds
+    variances_scaled = ae_fit * variances
+
+    # calculate how much of each group's variance is left in the residuals
+    # which is used to weight the squared residuals to calculate phi and mu_bar
+    weights = 1 / variances_scaled if method == "phi" else np.ones(rows)
+    residual_weights = np.eye(rows) - fit_weights
+    variance_left = (weights * expecteds**2) @ residual_weights**2 / expecteds**2
+    process_total = (variance_left * variances_scaled).sum()
+    between_total = (variance_left * expecteds_scaled**2).sum()
+
+    # calculate phi
+    phi = (weights * (actuals - expecteds_scaled) ** 2).sum() / process_total
+    mu_bar = between_total / process_total
+
+    # calculate sigma
+    def phi_to_sigma_squared(p: float) -> float:
+        return max(0.0, (p - 1) / mu_bar)
+
+    sigma_squared = phi_to_sigma_squared(phi)
+    sigma = np.sqrt(sigma_squared)
+
+    # calculate confidence intervals
+    alpha = 1 - conf_level
+    phi_ci = (
+        degrees_of_freedom * phi / stats.chi2.ppf(1 - alpha / 2, degrees_of_freedom),
+        degrees_of_freedom * phi / stats.chi2.ppf(alpha / 2, degrees_of_freedom),
+    )
+    sigma_ci = (
+        np.sqrt(phi_to_sigma_squared(phi_ci[0])),
+        np.sqrt(phi_to_sigma_squared(phi_ci[1])),
+    )
+
+    # logging
+    logger.info(f"estimated sigma using: `{method}`, detrend: `{detrend}`")
+    logger.info(f"estimated sigma: (`{sigma:.4f}`)")
+    logger.info(
+        f"`{conf_level:.0%}` confidence intervals "
+        f"[`{sigma_ci[0]:.4f}`, `{sigma_ci[1]:.4f}`]"
+    )
+    if trend_slope is not None:
+        logger.info(f"removed a trend of {trend_slope:.4f} A/E per group step.")
+    if sigma == 0.0:
+        logger.warning("estimated sigma floored at 0 (no excess over process variance)")
+    elif sigma_ci[0] == 0.0:
+        logger.warning(
+            "estimated sigma confidence interval crosses 0, suggesting possibly "
+            "no excess over process variance"
+        )
+    return {
+        "sigma": sigma,
+        "sigma_ci": sigma_ci,
+        "phi": phi,
+        "phi_ci": phi_ci,
+        "degrees_of_freedom": degrees_of_freedom,
+        "ae_total": ae_total,
+        "trend_slope": trend_slope,
+        "group_cols": group_col,
+    }
+
+
+def calc_component_variance(
+    seriatim_df: pd.DataFrame,
+    assumption: str,
+    suffix: str,
+    groupby_cols: list[str],
+    component_dict: dict,
+    scale_ae: bool = True,
+) -> pd.DataFrame:
+    """
+    Calculate the component variance for a rate based on the process variance and sigma.
+
+    total_variance = (process_variance * A/E)
+                    + Σ_shock_components [(sigma^2 * (expected * A/E)^2)]
+
+    It is expected that there will be a naming convention for
+    actuals, expecteds, and variances.
+      - naming convention:
+        - actual_<suffix>
+        - expected_<assumption>_<suffix>
+        - variance_<assumption>_<suffix>
+
+    Notes
+    -----
+    - Data needs to be aggregated at the level of the groupby_cols and shock_components
+      groupby_cols.
+    - variance_total is valid per row, but the variance cannot be summed
+      across rows, as it may underestimate if there is a shared shock.
+    - ae_total is used to match the units that were used to estimate sigma.
+
+    Parameters
+    ----------
+    seriatim_df : pd.DataFrame
+        DataFrame with the data.
+    assumption : str
+        Assumption for the expected values.
+    suffix : str
+        Suffix for the actuals and exposures columns.
+    groupby_cols : list[str]
+        List of columns to group by
+    component_dict : dict
+        Configuration dictionary specifying the centering scalar and shock
+        components:
+            {
+                "ae_total": {"ae_total": <ae_total> # estimated A/E total},
+                "components": {
+                    "<component_name>": {
+                        "sigma": float,               # from estimate_sigma()
+                        "group_cols": str | list[str] # shock grain columns
+                        }
+                }
+            }
+    scale_ae : bool, default True
+        Whether to scale the variance by the A/E total. This is needed to match
+        the units that were used to estimate sigma.
+
+    Returns
+    -------
+    variance_df : pd.DataFrame
+        DataFrame with the variance calculations, including:
+            - expected_<assumption>_<suffix>, actual_<suffix>
+            - variance_process_<suffix>
+            - variance_component_<name>_<suffix> for each shock component
+            - variance_total_<suffix>
+
+    Notes
+    -----
+    - **Non-additivity across rows:** `variance_total` is valid for each
+      output row individually, but cannot be summed across rows if those rows
+      share a common shock group (summing variances ignores cross-row
+      covariance and understates total variance). Re-run this function at the
+      coarser ``groupby_cols`` instead.
+    - **Unit alignment:** ``ae_total`` scales both process variance and
+      component expecteds so they match the centered basis on which ``sigma``
+      was estimated in :func:`estimate_sigma`.
+    - **Independence assumption:** Shock components are treated as mutually
+      independent, so their variance contributions are added directly.
+
+    """
+    # default columns
+    actual_col = f"actual_{suffix}"
+    expected_col = f"expected_{assumption}_{suffix}"
+    variance_col = f"variance_{assumption}_{suffix}"
+
+    # initialize
+    required_sum_cols = [expected_col, variance_col, actual_col]
+    cols_to_check = required_sum_cols + groupby_cols
+    ae_total = (
+        1.0 if not scale_ae else component_dict.get("ae_total", {}).get("ae_total", 1.0)
+    )
+    shock_components = component_dict.get("components", {})
+
+    # get shock columns
+    for name, component in shock_components.items():
+        required_keys = ["sigma", "group_cols"]
+        missing_keys = [key for key in required_keys if key not in component]
+        if missing_keys:
+            raise ValueError(
+                f"Component '{name}' is missing required keys: {missing_keys}."
+            )
+        component_group_cols = component["group_cols"]
+        component_group_cols = (
+            [component_group_cols]
+            if isinstance(component_group_cols, str)
+            else list(component_group_cols)
+        )
+        cols_to_check += component_group_cols
+
+    # validate columns exist
+    cols_to_check = list(dict.fromkeys(cols_to_check))
+    missing_cols = [col for col in cols_to_check if col not in seriatim_df.columns]
+    if missing_cols:
+        raise ValueError(
+            f"Missing columns: {', '.join(missing_cols)} in the DataFrame."
+        )
+
+    # groupby and sum
+    logger.info(f"calculating component_variance, grouped by: `{groupby_cols}`")
+    variance_df = seriatim_df.groupby(groupby_cols, observed=True)[
+        required_sum_cols
+    ].sum()
+    # scale variance by A/E total
+    logger.info(f"scaling variance by A/E total: `{ae_total:.2f}`")
+    variance_df[f"variance_process_{suffix}"] = variance_df[variance_col] * ae_total
+
+    # calculate total variance by computing each component variance and
+    # adding to the total variance
+    variance_df[f"variance_total_{suffix}"] = variance_df[f"variance_process_{suffix}"]
+    logger.info(f"shock_components: `{list(shock_components.keys())}`")
+    for name, component in shock_components.items():
+        sigma = component["sigma"]
+
+        component_group_cols = component["group_cols"]
+        component_group_cols = (
+            [component_group_cols]
+            if isinstance(component_group_cols, str)
+            else list(component_group_cols)
+        )
+
+        groupby_keys = list(dict.fromkeys(groupby_cols + component_group_cols))
+        means = (
+            seriatim_df.groupby(groupby_keys, observed=True)[expected_col].sum()
+            * ae_total
+        )
+
+        component_variance = (means**2).groupby(
+            level=list(range(len(groupby_cols)))
+        ).sum() * sigma**2
+
+        col_name = f"variance_component_{name}_{suffix}"
+        variance_df[col_name] = component_variance
+        variance_df[f"variance_total_{suffix}"] = (
+            variance_df[f"variance_total_{suffix}"] + variance_df[col_name]
+        )
+
+    # calculate sd
+    variance_df[f"sd_process_{suffix}"] = np.sqrt(
+        variance_df[f"variance_process_{suffix}"]
+    )
+    variance_df[f"sd_total_{suffix}"] = np.sqrt(variance_df[f"variance_total_{suffix}"])
+
+    # reorder columns
+    variance_df = variance_df[
+        [actual_col, expected_col, f"variance_process_{suffix}"]
+        + [f"variance_component_{name}_{suffix}" for name in shock_components.keys()]
+        + [f"variance_total_{suffix}", f"sd_process_{suffix}", f"sd_total_{suffix}"]
+    ]
+
+    return variance_df
 
 
 def calc_confidence_intervals(
@@ -784,6 +1227,9 @@ def calc_confidence_intervals(
 ) -> tuple[pd.Series, pd.Series]:
     """
     Calculate the confidence intervals for a rate based on the variance.
+
+    Assumes a normal distribution for the rate.
+    The confidence intervals are calculated as:
 
     confidence_interval = z_score * sqrt(variance)
 
@@ -815,7 +1261,7 @@ def calc_confidence_intervals(
     # calculate the confidence intervals
     z_score = stats.norm.ppf(1 - (1 - confidence_level) / 2)
     logger.info(
-        f"Confidence Intervals - z-score: {z_score:.2f}, "
+        f"Confidence Intervals, normal dist - z-score: {z_score:.2f}, "
         f"confidence level: {confidence_level:.0%}"
     )
     margin_of_error = z_score * np.sqrt(summary_df[variance_col])
@@ -828,10 +1274,11 @@ def calc_confidence_intervals(
 def summarize_study(
     study_df: pd.DataFrame,
     groupby_cols: list,
-    expecteds: list,
+    assumptions: list,
     suffixes: list,
     ratios: list,
-    ci: bool = False,
+    confidence_level: float | None = None,
+    component_dicts: dict | None = None,
     mapping: dict | None = None,
 ) -> pd.DataFrame:
     """
@@ -840,10 +1287,10 @@ def summarize_study(
     It is expected that there will be a naming convention for
     actuals, exposures, expecteds, and variances.
       - naming convention:
-        - actuals_<suffix>
-        - exposures_<suffix>
-        - expected_<version>_<suffix>
-        - variance_<version>_<suffix>
+        - actual_<suffix>
+        - exposure_<suffix>
+        - expected_<assumption>_<suffix>
+        - variance_<assumption>_<suffix>
 
     Parameters
     ----------
@@ -851,16 +1298,20 @@ def summarize_study(
         DataFrame with the data.
     groupby_cols : list
         List of columns to group by.
-    expecteds : list
-        List of expected versions to calculate rates for.
+    assumptions : list
+        List of assumptions to calculate rates for.
     suffixes : list
         List of suffixes for the actuals and exposures columns
         for example ["cnt", "amt"]
     ratios : list
         List of ratios to calculate
         for example ["ae", "ao"]
-    ci : bool, optional default=True
-        Whether to calculate confidence intervals for the rates.
+    confidence_level : float, optional default=None
+        Confidence level for the intervals
+        default None (no confidence intervals calculated).
+    component_dicts : dict, optional default=None
+        Dict of "variance components" to calculate component variance.
+        see `calc_component_variance` for details on dict structure.
     mapping : dict, optional default=None
         Mapping for the column names if they differ from the expected column names.
 
@@ -871,6 +1322,7 @@ def summarize_study(
 
     """
     # default column names
+    logger.info("creating summarized study")
     actuals_prefix = "actual"
     exposures_prefix = "exposure"
     expecteds_prefix = "expected"
@@ -887,28 +1339,17 @@ def summarize_study(
     actual_cols = [f"{actuals_prefix}_{suffix}" for suffix in suffixes]
     exposure_cols = [f"{exposures_prefix}_{suffix}" for suffix in suffixes]
     expected_cols = [
-        f"{expecteds_prefix}_{version}_{suffix}"
-        for version in expecteds
+        f"{expecteds_prefix}_{assumption}_{suffix}"
+        for assumption in assumptions
         for suffix in suffixes
     ]
     variance_cols = [
-        f"{variance_prefix}_{version}_{suffix}"
-        for version in expecteds
+        f"{variance_prefix}_{assumption}_{suffix}"
+        for assumption in assumptions
         for suffix in suffixes
     ]
 
     # validations
-    # columns exist
-    required_cols = actual_cols + exposure_cols + expected_cols
-    if ci and "ae" in ratios:
-        required_cols += variance_cols
-    missing_cols = [col for col in required_cols if col not in study_df.columns]
-    if missing_cols:
-        raise ValueError(
-            f"Missing columns: {', '.join(missing_cols)} in the DataFrame. "
-            f"Please check the column names and the mapping provided."
-        )
-
     # ratios are valid
     invalid_ratios = [ratio for ratio in ratios if ratio not in ["ae", "ao"]]
     if invalid_ratios:
@@ -917,57 +1358,161 @@ def summarize_study(
             f"Valid options are 'ae' and 'ao'."
         )
 
-    # summarize data
-    logger.info("creating summarized study")
-    logger.info(f"summing: `{', '.join(required_cols)}`")
+    # columns exist
+    required_cols = list(actual_cols)
+    if "ao" in ratios:
+        required_cols += exposure_cols
+        n_zero_exposure = study_df[exposure_cols].eq(0).any(axis=1).sum()
+        if n_zero_exposure > 0:
+            logger.warning(
+                f"There are `{n_zero_exposure}` rows with zero exposure, these "
+                f"will result in NaN for a/o."
+            )
+    if "ae" in ratios:
+        required_cols += expected_cols
+        n_zero_expected = study_df[expected_cols].eq(0).any(axis=1).sum()
+        if n_zero_expected > 0:
+            logger.warning(
+                f"There are `{n_zero_expected}` rows with zero expected, these "
+                f"will result in NaN for a/e and ci."
+            )
+    if component_dicts is not None or confidence_level is not None:
+        required_cols += variance_cols
+    missing_cols = [col for col in required_cols if col not in study_df.columns]
+    if missing_cols:
+        raise ValueError(
+            f"Missing columns: {', '.join(missing_cols)} in the DataFrame. "
+            f"Please check the column names and the mapping provided."
+        )
+
+    # confidence level is valid
+    if confidence_level is not None and not 0 < confidence_level < 1:
+        raise ValueError(
+            f"confidence_level: `{confidence_level}`, must be strictly between 0 and 1."
+        )
+
+    # component_dicts are valid
+    assumption_pairs = [(a, s) for a in assumptions for s in suffixes]
+    if component_dicts is not None:
+        logger.info("variance is based on component variance")
+        expected_components = {f"component_{a}_{s}" for a, s in assumption_pairs}
+        # check lengths and use same component if only one is provided
+        if len(component_dicts) == 1 and set(component_dicts) != expected_components:
+            original_component = next(iter(component_dicts.keys()))
+            original_value = next(iter(component_dicts.values()))
+            component_dicts = dict.fromkeys(expected_components, original_value)
+            logger.info(
+                f"using component: `{original_component}` "
+                f"for all assumption pairs: `{assumption_pairs}`"
+            )
+        elif len(component_dicts) != len(assumption_pairs):
+            raise ValueError(
+                f"length of components: `{len(component_dicts)}` does not "
+                f"match the number of assumptions: `{len(assumption_pairs)}`"
+            )
+
+        # ensure there is a component for each assumption
+        missing_components = sorted(expected_components - set(component_dicts))
+        if missing_components:
+            raise ValueError(
+                f"Missing components for assumptions: {', '.join(missing_components)}"
+            )
+
+    # summarize data in groupby
+    sum_cols = [
+        col
+        for col in dict.fromkeys(
+            actual_cols + exposure_cols + expected_cols + variance_cols
+        )
+        if col in study_df.columns
+    ]
+    logger.info(f"summing: `{', '.join(sum_cols)}`")
     logger.info(f"calculating ratios: `{', '.join(ratios)}`")
     summary_df = (
         study_df.groupby(groupby_cols, observed=True, sort=False)
-        .agg(dict.fromkeys(required_cols, "sum"))
+        .agg(dict.fromkeys(sum_cols, "sum"))
         .reset_index()
     )
+    if confidence_level is not None and "ae" in ratios:
+        z_score = stats.norm.ppf(1 - (1 - confidence_level) / 2)
+        logger.info(
+            f"calculating confidence intervals around 1.0 - normal dist, "
+            f"`{confidence_level:.0%}` (`{z_score:.2f}`)"
+        )
+
+    # calculate component variance
+    if component_dicts is not None:
+        for assumption in assumptions:
+            for suffix in suffixes:
+                variance_col = f"{variance_prefix}_{assumption}_{suffix}"
+                temp_col = f"variance_total_{suffix}"
+                component_dict = component_dicts.get(
+                    f"component_{assumption}_{suffix}", {}
+                )
+                component_variance_df = suppress_logs(calc_component_variance)(
+                    seriatim_df=study_df,
+                    assumption=assumption,
+                    suffix=suffix,
+                    groupby_cols=groupby_cols,
+                    component_dict=component_dict,
+                )
+                component_variance_df = component_variance_df.reset_index()[
+                    [*groupby_cols, temp_col]
+                ]
+                summary_df = summary_df.merge(
+                    component_variance_df,
+                    on=groupby_cols,
+                    how="left",
+                    validate="one_to_one",
+                )
+                summary_df[variance_col] = summary_df[temp_col]
+                summary_df = summary_df.drop(columns=[temp_col])
 
     # calculate ratios
-    for ratio in ratios:
-        for version in expecteds:
-            for suffix in suffixes:
-                expected_col = f"{expecteds_prefix}_{version}_{suffix}"
-                actual_col = f"{actuals_prefix}_{suffix}"
-                exposure_col = f"{exposures_prefix}_{suffix}"
-                if ratio == "ae":
-                    ratio_col = f"{ratio}_{version}_{suffix}"
-                    summary_df[ratio_col] = (
-                        summary_df[actual_col] / summary_df[expected_col]
-                    )
-                    if ci:
-                        variance_col = f"{variance_prefix}_{version}_{suffix}"
-                        lower_col = f"ci_lower_ae_{version}_{suffix}"
-                        upper_col = f"ci_upper_ae_{version}_{suffix}"
+    if "ao" in ratios:
+        for suffix in suffixes:
+            ratio_col = f"ao_{suffix}"
+            actual_col = f"{actuals_prefix}_{suffix}"
+            exposure_col = f"{exposures_prefix}_{suffix}"
+            summary_df[ratio_col] = summary_df[actual_col] / summary_df[
+                exposure_col
+            ].replace(0, np.nan)
 
-                        expected_lower, expected_upper = suppress_logs(
-                            calc_confidence_intervals
-                        )(
-                            summary_df=summary_df,
-                            estimate_col=expected_col,
-                            variance_col=variance_col,
-                        )
-                        summary_df[lower_col] = (
-                            expected_lower / summary_df[expected_col]
-                        )
-                        summary_df[upper_col] = (
-                            expected_upper / summary_df[expected_col]
-                        )
-                elif ratio == "ao":
-                    ratio_col = f"{ratio}_{suffix}"
-                    summary_df[ratio_col] = (
-                        summary_df[actual_col] / summary_df[exposure_col]
+    if "ae" in ratios:
+        for assumption in assumptions:
+            for suffix in suffixes:
+                expected_col = f"{expecteds_prefix}_{assumption}_{suffix}"
+                actual_col = f"{actuals_prefix}_{suffix}"
+                variance_col = f"{variance_prefix}_{assumption}_{suffix}"
+
+                ratio_col = f"ae_{assumption}_{suffix}"
+                summary_df[ratio_col] = summary_df[actual_col] / summary_df[
+                    expected_col
+                ].replace(0, np.nan)
+                if confidence_level is not None:
+                    lower_col = f"ci_lower_ae_{assumption}_{suffix}"
+                    upper_col = f"ci_upper_ae_{assumption}_{suffix}"
+
+                    expected_lower, expected_upper = suppress_logs(
+                        calc_confidence_intervals
+                    )(
+                        summary_df=summary_df,
+                        estimate_col=expected_col,
+                        variance_col=variance_col,
+                        confidence_level=confidence_level,
                     )
+                    summary_df[lower_col] = expected_lower / summary_df[
+                        expected_col
+                    ].replace(0, np.nan)
+                    summary_df[upper_col] = expected_upper / summary_df[
+                        expected_col
+                    ].replace(0, np.nan)
 
     return summary_df
 
 
 def normalize(
-    df: pd.DataFrame,
+    df: pd.DataFrame | pl.LazyFrame,
     features: list[str],
     normalize_col: list[str] | str,
     weight_col: list[str] | str | None = None,
@@ -1012,7 +1557,7 @@ def normalize(
 
     Parameters
     ----------
-    df : pd.DataFrame
+    df : pd.DataFrame | pl.LazyFrame
         DataFrame to normalize.
     features : list
         List of columns to group by.
@@ -1270,10 +1815,14 @@ def calc_relative_risk(
                         / pl.col("weight_sum").sum()
                     ).alias("fallback")
                 )
-            grouped_df = grouped_df.with_columns(
-                pl.col("baseline_ratio")
-                .fill_null(fallback.collect().item())
-                .alias("baseline_ratio")
+            grouped_df = (
+                grouped_df.join(fallback, how="cross")
+                .with_columns(
+                    pl.col("baseline_ratio")
+                    .fill_null(pl.col("fallback"))
+                    .alias("baseline_ratio")
+                )
+                .drop("fallback")
             )
 
         # calculate relative risk
@@ -1290,9 +1839,11 @@ def calc_relative_risk(
         )
 
         if relative_to == "reference":
-            reference_risks = grouped_df.group_by(
-                relative_cols, maintain_order=True
-            ).agg(pl.col("relative_risk").min().alias("reference_risk"))
+            reference_risks = (
+                grouped_df.sort([*relative_cols, *features])
+                .group_by(relative_cols, maintain_order=True)
+                .agg(pl.col("relative_risk").first().alias("reference_risk"))
+            )
 
             grouped_df = grouped_df.join(reference_risks, on=relative_cols, how="left")
             grouped_df = grouped_df.with_columns(
@@ -1381,9 +1932,8 @@ def calc_relative_risk(
 
         if relative_to == "reference":
             reference_risks = (
-                grouped_df.groupby(relative_cols, observed=True, sort=False)[
-                    "relative_risk"
-                ]
+                grouped_df.sort_values([*relative_cols, *features])
+                .groupby(relative_cols, observed=True, sort=False)["relative_risk"]
                 .first()
                 .reset_index()
                 .rename(columns={"relative_risk": "reference_risk"})
@@ -1443,14 +1993,14 @@ def calc_moments(
 
     mean = moment_1
     variance = (moment_2_p1 - moment_2_p2)
-    skewness = -(moment_3_p1 - 3 * moment_3_p2 + 2 * moment_3_p3) / variance ** 1.5
+    skewness = (moment_3_p1 - 3 * moment_3_p2 + 2 * moment_3_p3) / variance ** 1.5
 
     Notes
     -----
     Needs to be based on seriatim data and not aggregated data.
 
-    skewnes can also be calculated as:
-    skewness = (2 * rate - 1) / (amount^2 * exposure * rate * (1 - rate)) ^ 0.5
+    skewness can also be calculated as:
+    skewness = (1 - 2 * rate) / (exposure * rate * (1 - rate)) ^ 0.5
 
     Reference
     ---------
@@ -1544,18 +2094,13 @@ def calc_qx_exp_ae(
 
     """
     model_data[f"qx_{model_name}"] = predictions
-    model_data[f"exp_amt_{model_name}"] = (
+    model_data[f"exp_{model_name}"] = (
         model_data[f"qx_{model_name}"] * model_data[exposure_col]
     )
-    model_data[f"ae_{model_name}"] = np.where(
-        model_data[exposure_col] == 0,
-        0,
-        np.where(
-            model_data[f"exp_amt_{model_name}"] == 0,
-            1,
-            model_data[actual_col] / model_data[f"exp_amt_{model_name}"],
-        ),
-    )
+    model_data[f"ae_{model_name}"] = model_data[actual_col] / model_data[
+        f"exp_{model_name}"
+    ].replace(0, np.nan)
+
     return model_data
 
 
@@ -1583,6 +2128,8 @@ def _get_study_periods(
     -------
     periods : list
         list of (bos, eos) tuples for each period.
+        options include "annually", "semi-annually", "quarterly", "monthly",
+        "weekly", and "daily".
 
     """
     freq_map = {
@@ -1612,14 +2159,66 @@ def _get_study_periods(
         return [(d, d) for d in pd.date_range(bos_date, eos_date, freq="D")]
 
     starts = pd.date_range(bos_date, eos_date, freq=freq_map[study_frequency])
-    periods = []
-    for start in starts:
-        end = min(
-            start
-            + pd.tseries.offsets.DateOffset(**date_offset_kwargs[study_frequency])
-            - pd.Timedelta(days=1),
-            eos_date,
+
+    # date_range won't include the bos_date if it is in the middle of a period.
+    # for example, 01-15-2025 with monthly frequency will generate 02-01-2025 as
+    # the first period start date,
+    # this captures the partial exposure.
+    if len(starts) == 0 or starts[0] > bos_date:
+        logger.warning(
+            f"bos_date `{bos_date}` does not begin on a frequency boundary, "
+            f"but will be included."
         )
+        starts = starts.insert(0, bos_date)
+
+    periods = []
+    for i, start in enumerate(starts):
+        if i + 1 < len(starts):
+            end = starts[i + 1] - pd.Timedelta(days=1)
+        else:
+            end = (
+                start
+                + pd.tseries.offsets.DateOffset(**date_offset_kwargs[study_frequency])
+                - pd.Timedelta(days=1)
+            )
+        end = min(end, eos_date)
         periods.append((start, end))
 
     return periods
+
+
+def _date_from_parts(year: pd.Series, month: pd.Series, day: pd.Series) -> pd.Series:
+    """
+    Build dates from "year", "month", and "day" columns.
+
+    Notes
+    -----
+    Feb 29 to Feb 28 in non-leap years.
+
+    Parameters
+    ----------
+    year : pd.Series
+        Series with the year values.
+    month : pd.Series
+        Series with the month values.
+    day : pd.Series
+        Series with the day values.
+
+    Returns
+    -------
+    dates : pd.Series
+        Series with the built dates.
+
+    """
+    dates = pd.to_datetime({"year": year, "month": month, "day": day}, errors="coerce")
+    mask = dates.isna() & year.notna() & month.notna() & day.notna()
+    if mask.any():
+        dates = dates.copy()
+        dates[mask] = pd.to_datetime(
+            {
+                "year": year[mask],
+                "month": month[mask],
+                "day": pd.Series(28, index=year[mask].index),
+            },
+        )
+    return dates

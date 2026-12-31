@@ -8,6 +8,7 @@ to run (can take up to 150 seconds). Timeout is setup in compose file.
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
+from datetime import datetime
 
 import dash_ag_grid as dag
 import dash_bootstrap_components as dbc
@@ -31,7 +32,7 @@ from sklearn.linear_model import LinearRegression
 from morai.dashboard.components import common_build, dash_formats
 from morai.dashboard.utils import dashboard_helper as dh
 from morai.experience import charters
-from morai.integrations import cdc
+from morai.integrations import cdc, hmd
 from morai.models import core
 from morai.utils import custom_logger, helpers, sql
 
@@ -49,13 +50,17 @@ CDC_WAIT_TIME_SECONDS = 16
 FILTER_MI_PREFIX = "cdc-mi"
 FILTER_COD_PREFIX = "cdc-cod"
 FILTER_COD_TRENDS_PREFIX = "cdc-cod-trends"
+FILTER_POP_TRENDS_PREFIX = "cdc-pop-trends"
 FILTER_MONTHLY_PREFIX = "cdc-monthly"
 # provides when to use data from 18 dataset as there is overlap in 99 dataset
 # the 99 dataset ends in 2020 and the 18 dataset starts in 2018
 NEW_DATASET_START_YEAR = 2021
-# training for cod trend and population trend
-TRAIN_START_YEAR = 2010
-TRAIN_END_YEAR = 2019
+# training years for the death trend (cod linear baseline and Lee-Carter)
+DEATH_TRAIN_START_YEAR = 2015
+DEATH_TRAIN_END_YEAR = 2019
+# training years for the population trend used to fill the ~2-year population lag
+POP_TRAIN_START_YEAR = 2023
+POP_TRAIN_END_YEAR = 2024
 # grouping for cod analysis
 CATEGORY_COL = "simple_grouping"
 # ibnr adjustment factors for the lag week
@@ -77,12 +82,13 @@ IBNR_FACTORS = {
 }
 PARTIAL_WEEKS_TO_EXCLUDE = 7
 # mi
-ROLLING_MI_YEARS = 10
+ROLLING_MI_YEARS = 10  # default for the rolling MI years filter
 
 
 def layout():
     """CDC layout."""
     last_updated_meta = cdc.get_last_updated()
+    hmd_meta = hmd.get_last_updated()
     recent_week = last_updated_meta["recent_week"]
     ibnr_factors_included = {
         recent_week - k: v
@@ -98,6 +104,7 @@ def layout():
         [
             dcc.Store(id="store-cdc-results", storage_type="session"),
             dcc.Download(id="download-dataframe-csv"),
+            dcc.Download(id="download-cdc-reference"),
             # Header section with gradient background
             html.Div(
                 [
@@ -147,7 +154,7 @@ def layout():
                                             "Requires a local database at ",
                                             html.Code("files/integrations/cdc/cdc.sql"),
                                             html.Br(),
-                                            "Data sourced from ",
+                                            "Death data sourced from ",
                                             html.A(
                                                 "wonder.cdc.gov",
                                                 href="https://wonder.cdc.gov/",
@@ -186,6 +193,41 @@ def layout():
                                                     ),
                                                 ],
                                             ),
+                                            "Population data sourced from:",
+                                            html.Br(),
+                                            html.Ul(
+                                                [
+                                                    html.Li(
+                                                        [
+                                                            html.A(
+                                                                "USA Exposures (HMD)",
+                                                                href="https://www.mortality.org/Country/Country?cntr=USA",
+                                                                target="_blank",
+                                                            ),
+                                                        ]
+                                                    ),
+                                                ],
+                                            ),
+                                            "CDC Reference workbook: ",
+                                            html.Ul(
+                                                [
+                                                    html.Li(
+                                                        [
+                                                            html.A(
+                                                                [
+                                                                    html.I(
+                                                                        className="fas fa-file-excel me-1"
+                                                                    ),
+                                                                    "cdc_reference.xlsx",
+                                                                ],
+                                                                id="link-download-cdc-reference",
+                                                                href="#",
+                                                                n_clicks=0,
+                                                            ),
+                                                        ]
+                                                    ),
+                                                ],
+                                            ),
                                             "Notes: ",
                                             html.Br(),
                                             html.Ul(
@@ -210,6 +252,12 @@ def layout():
                                                                     ),
                                                                 ]
                                                             ),
+                                                        ]
+                                                    ),
+                                                    html.Li(
+                                                        [
+                                                            "HMD population data has better accuracy than CDC population data, "
+                                                            "especially for older ages."
                                                         ]
                                                     ),
                                                 ]
@@ -252,13 +300,24 @@ def layout():
                                                 className="fas fa-clock me-1 text-muted"
                                             ),
                                             html.Label(
-                                                "Data Through: ",
+                                                "CDC Data Through: ",
                                             ),
                                             html.Span(
                                                 last_updated_meta[
                                                     "data_through"
                                                 ].date(),
                                                 id="data-through-text",
+                                            ),
+                                            html.Br(),
+                                            html.I(
+                                                className="fas fa-clock me-1 text-muted"
+                                            ),
+                                            html.Label(
+                                                "HMD Data Through: ",
+                                            ),
+                                            html.Span(
+                                                hmd_meta["data_through"].date(),
+                                                id="hmd-data-through-text",
                                             ),
                                         ],
                                         className="text-center small text-muted",
@@ -393,7 +452,9 @@ def layout():
                                 [
                                     html.I(className="fas fa-info-circle me-2"),
                                     "Standardized mortality rate compared to a linear regression baseline trained on "
-                                    f"{TRAIN_START_YEAR}-{TRAIN_END_YEAR}. ",
+                                    f"{DEATH_TRAIN_START_YEAR}-{DEATH_TRAIN_END_YEAR}. ",
+                                    html.Br(),
+                                    f"Note: population stats have a ~2-year lag; {POP_TRAIN_START_YEAR}-{POP_TRAIN_END_YEAR} population trend is extrapolated to fill the gap.",
                                     html.Br(),
                                     "The 'cause of death excess' won't match the 'population excess' as the 'cause of death' "
                                     "uses standardized deaths while the 'population' uses crude deaths. As the population gets "
@@ -462,7 +523,12 @@ def layout():
                                         common_build._build_tabbed_content(
                                             tabs=[
                                                 common_build.TabSpec(
-                                                    label="Trends", tab_id="trends"
+                                                    label="Excess Trend - Rate",
+                                                    tab_id="trends",
+                                                ),
+                                                common_build.TabSpec(
+                                                    label="Excess Trend - Pct",
+                                                    tab_id="trends-pct",
                                                 ),
                                                 common_build.TabSpec(
                                                     label="Actuals",
@@ -575,26 +641,92 @@ def layout():
                             dbc.Alert(
                                 [
                                     html.I(className="fas fa-info-circle me-2"),
-                                    f"Lee-Carter population model trained on {TRAIN_START_YEAR}-{TRAIN_END_YEAR}, extrapolated through the current year. ",
+                                    f"Lee-Carter population model trained on {DEATH_TRAIN_START_YEAR}-{DEATH_TRAIN_END_YEAR}, extrapolated through the current year. ",
                                     html.Br(),
-                                    f"Note: population stats have a ~2-year lag; {TRAIN_START_YEAR}-{TRAIN_END_YEAR} trend is extrapolated to fill the gap.",
+                                    f"Note: population stats have a ~2-year lag; {POP_TRAIN_START_YEAR}-{POP_TRAIN_END_YEAR} population trend is extrapolated to fill the gap.",
                                 ],
                                 color="info",
                                 className="py-2 mb-3 small",
                             ),
                             dbc.Row(
-                                common_build._build_tabbed_content(
-                                    tabs=[
-                                        common_build.TabSpec(
-                                            label="Excess Chart", tab_id="excess-chart"
+                                [
+                                    dbc.Col(
+                                        common_build._build_tabbed_content(
+                                            tabs=[
+                                                common_build.TabSpec(
+                                                    label="Excess Trend - Rate",
+                                                    tab_id="excess-chart",
+                                                ),
+                                                common_build.TabSpec(
+                                                    label="Excess Trend - Pct",
+                                                    tab_id="excess-chart-pct",
+                                                ),
+                                                common_build.TabSpec(
+                                                    label="Excess Table",
+                                                    tab_id="excess-table",
+                                                ),
+                                            ],
+                                            prefix=FILTER_POP_TRENDS_PREFIX,
                                         ),
-                                        common_build.TabSpec(
-                                            label="Excess Table",
-                                            tab_id="excess-table",
+                                        width=10,
+                                    ),
+                                    dbc.Col(
+                                        dbc.Card(
+                                            [
+                                                dbc.CardHeader(
+                                                    html.H5(
+                                                        [
+                                                            html.I(
+                                                                className="fas fa-filter me-2"
+                                                            ),
+                                                            "Filters",
+                                                        ],
+                                                        className="mb-0",
+                                                    ),
+                                                    className="bg-light",
+                                                ),
+                                                dbc.CardBody(
+                                                    html.Div(
+                                                        [
+                                                            html.Label(
+                                                                "Age Group",
+                                                                className="fw-bold",
+                                                            ),
+                                                            dcc.Dropdown(
+                                                                id={
+                                                                    "type": "filter-str",
+                                                                    "prefix": FILTER_POP_TRENDS_PREFIX,
+                                                                    "index": "age_groups",
+                                                                },
+                                                                options=[],
+                                                                multi=True,
+                                                                clearable=True,
+                                                                className="ms-2",
+                                                            ),
+                                                            html.Label(
+                                                                "Gender",
+                                                                className="fw-bold mt-3",
+                                                            ),
+                                                            dcc.Dropdown(
+                                                                id={
+                                                                    "type": "filter-str",
+                                                                    "prefix": FILTER_POP_TRENDS_PREFIX,
+                                                                    "index": "gender",
+                                                                },
+                                                                options=[],
+                                                                multi=True,
+                                                                clearable=True,
+                                                                className="ms-2",
+                                                            ),
+                                                        ],
+                                                    ),
+                                                ),
+                                            ],
+                                            className="shadow-sm h-100",
                                         ),
-                                    ],
-                                    prefix="cdc-pop-trends",
-                                ),
+                                        width=2,
+                                    ),
+                                ],
                             ),
                         ],
                         title=[
@@ -807,6 +939,10 @@ def layout():
                                     "Crude adjusted rate = weighted sum (deaths / population) weighted by 2000 population age distribution. (per 100,000 people) ",
                                     html.Br(),
                                     "whl = whittaker-henderson-lowrie method for smoothing (order = 3, lamda=400)",
+                                    html.Br(),
+                                    "The rolling window is inclusive of the current year. "
+                                    "For example, `rolling=5` for observation year 2025 uses the period "
+                                    "2020-2025 (6 data points / 5 years of change).",
                                 ],
                                 color="info",
                                 className="py-2 mb-3 small",
@@ -849,9 +985,25 @@ def layout():
                                                     className="bg-light",
                                                 ),
                                                 dbc.CardBody(
-                                                    html.Div(
-                                                        id=f"{FILTER_MI_PREFIX}-filters",
-                                                    ),
+                                                    [
+                                                        html.Label(
+                                                            "Rolling MI Years",
+                                                            className="fw-bold",
+                                                        ),
+                                                        dbc.Input(
+                                                            id=f"{FILTER_MI_PREFIX}-rolling-years",
+                                                            type="number",
+                                                            min=1,
+                                                            step=1,
+                                                            value=ROLLING_MI_YEARS,
+                                                            debounce=True,
+                                                            className="ms-2 mb-3",
+                                                            style={"width": "6rem"},
+                                                        ),
+                                                        html.Div(
+                                                            id=f"{FILTER_MI_PREFIX}-filters",
+                                                        ),
+                                                    ]
                                                 ),
                                             ],
                                             className="shadow-sm h-100",
@@ -884,6 +1036,60 @@ def layout():
 #   \____\__,_|_|_|_.__/ \__,_|\___|_|\_\___/
 
 
+def _excess_pct_chart(x: pd.Series, pct: pd.Series, title: str) -> go.Figure:
+    """
+    Create a single-line chart of the excess percent (actual / expected - 1).
+
+    Parameters
+    ----------
+    x : pd.Series
+        The x-axis values (year).
+    pct : pd.Series
+        The excess percent values.
+    title : str
+        The chart title.
+
+    Returns
+    -------
+    fig : go.Figure
+        The excess percent chart.
+
+    """
+    fig = go.Figure(
+        go.Scatter(
+            x=x,
+            y=pct,
+            mode="lines+markers",
+            name="excess %",
+            hovertemplate="%{x}: %{y:.1%}<extra></extra>",
+        )
+    )
+    fig.add_hline(y=0, line_dash="dash", line_color="gray")
+    fig.update_layout(
+        title=title,
+        xaxis_title="year",
+        yaxis_title="excess %",
+        yaxis_tickformat=".0%",
+    )
+    return fig
+
+
+@callback(
+    Output("download-cdc-reference", "data"),
+    Input("link-download-cdc-reference", "n_clicks"),
+    prevent_initial_call=True,
+)
+def download_cdc_reference(n_clicks: int) -> dict:
+    """Download the CDC reference workbook used for the simple grouping mapping."""
+    if not n_clicks:
+        raise dash.exceptions.PreventUpdate
+    filepath = helpers.FILES_PATH / "integrations" / "cdc" / "cdc_reference.xlsx"
+    if not filepath.exists():
+        logger.error(f"The reference file was not found here: {filepath}")
+        raise dash.exceptions.PreventUpdate
+    return dcc.send_file(str(filepath))
+
+
 @callback(
     [
         Output("cdc-toast", "is_open"),
@@ -913,12 +1119,25 @@ def update_cdc_data_async(n_clicks):
             new_data_through = cdc.get_cdc_data_xml(xml_filename="mcd18_check.xml")[
                 "data_through"
             ].unique()
+            new_last_updated = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
             if new_data_through <= data_through:
                 return "no_update", None
             # get new data and update the database
             time.sleep(CDC_WAIT_TIME_SECONDS)
             refresh_cdc_data()
-            new_last_updated = cdc.get_last_updated()["last_updated"]
+
+            # get hmd data if the last update was more than a year ago
+            hmd_data_through = pd.to_datetime(hmd.get_last_updated()["data_through"])
+            if (pd.Timestamp.now().date() - hmd_data_through.date()).days > 365:
+                logger.info("updating HMD data")
+                hmd_df = hmd.get_hmd_dataframe()
+                sql.export_to_sql(
+                    df=hmd_df,
+                    db_filepath=helpers.FILES_PATH / "integrations" / "hmd" / "hmd.sql",
+                    table_name="hmd",
+                    if_exists="replace",
+                )
+
             with thread_lock:
                 return "success", new_last_updated
         except Exception as e:
@@ -1213,6 +1432,7 @@ def display_cdc_cod_trends(n_clicks, active_tab, option_value, age_group_value):
 
     # initialize
     db_filepath = helpers.FILES_PATH / "integrations" / "cdc" / "cdc.sql"
+    hmd_db_filepath = helpers.FILES_PATH / "integrations" / "hmd" / "hmd.sql"
 
     # get the data
     try:
@@ -1222,6 +1442,7 @@ def display_cdc_cod_trends(n_clicks, active_tab, option_value, age_group_value):
         mcd18_cod = cdc.get_cdc_data_sql(
             db_filepath=db_filepath, table_name="mcd18_cod"
         )
+        hmd_df = hmd.get_hmd_data_sql(db_filepath=hmd_db_filepath, table_name="hmd")
     except Exception as e:
         logger.error(f"Failed to load table: {e}")
         return (
@@ -1242,6 +1463,36 @@ def display_cdc_cod_trends(n_clicks, active_tab, option_value, age_group_value):
     cod_all = pd.concat([mcd99_cod, mcd18_cod], ignore_index=True)
     include_age_groups = age_group_value if age_group_value else cdc.AGE_GROUP_ORDER
     cod_all = cod_all[cod_all["age_groups"].isin(include_age_groups)]
+
+    # merge in HMD population in place of CDC population
+    # HMD population has more dynamic population data and
+    # adjusts older age groups to be more accurate than CDC population data
+    labels = [o["value"] for o in age_group_options if o["value"] != "Not Stated"]
+    bins = [
+        0 if v.startswith("<") else int(v.split("-")[0].split("+")[0].split()[0])
+        for v in labels
+    ] + [np.inf]
+
+    hmd_grouped = (
+        hmd_df.assign(
+            age_groups=pd.cut(hmd_df["age"], bins=bins, labels=labels, right=False)
+        )
+        .groupby(["year", "age_groups"], observed=True, as_index=False)[
+            "total_exposure"
+        ]
+        .sum()
+    )
+    hmd_grouped["age_groups"] = hmd_grouped["age_groups"].astype(str)
+    cod_all = cod_all.merge(
+        hmd_grouped,
+        on=["year", "age_groups"],
+        how="left",
+        validate="many_to_one",
+    )
+    cod_all["population"] = cod_all.pop("total_exposure").combine_first(
+        cod_all["population"]
+    )
+    cod_all.loc[(cod_all["age_groups"] == "Not Stated"), "population"] = np.nan
 
     # map category_col and add every combo of [year, age_groups, category_col]
     cod_all = cdc.map_reference(
@@ -1270,6 +1521,18 @@ def display_cdc_cod_trends(n_clicks, active_tab, option_value, age_group_value):
     cod_all["population"] = cod_all.groupby(["year", "age_groups"])[
         "population"
     ].transform("first")
+
+    # update population for provision years using trend
+    pop_df = cod_all.groupby(["year", "age_groups"])["population"].first().reset_index()
+    pop_df = _trend_population(
+        pop_df=pop_df,
+        group_col="age_groups",
+        train_start_year=POP_TRAIN_START_YEAR,
+        train_end_year=POP_TRAIN_END_YEAR,
+    )
+    cod_all = cod_all.drop(columns="population").merge(
+        pop_df, on=["year", "age_groups"], how="left"
+    )
 
     # normalize the partial deaths
     cod_all["deaths"] = cod_all["deaths"].astype(float)
@@ -1310,7 +1573,8 @@ def display_cdc_cod_trends(n_clicks, active_tab, option_value, age_group_value):
 
     # train the data based on year and the category using linear regression
     train_df = cod_all[
-        (cod_all["year"] >= TRAIN_START_YEAR) & (cod_all["year"] <= TRAIN_END_YEAR)
+        (cod_all["year"] >= DEATH_TRAIN_START_YEAR)
+        & (cod_all["year"] <= DEATH_TRAIN_END_YEAR)
     ]
     train_df = (
         train_df.groupby(["year", CATEGORY_COL])[["crude_adj"]].sum().reset_index()
@@ -1320,7 +1584,7 @@ def display_cdc_cod_trends(n_clicks, active_tab, option_value, age_group_value):
     models = {}
     for cod in train_df[CATEGORY_COL].unique():
         cod_subset = train_df[train_df[CATEGORY_COL] == cod]
-        X = (cod_subset["year"] - TRAIN_START_YEAR).values.reshape(-1, 1)
+        X = (cod_subset["year"] - DEATH_TRAIN_START_YEAR).values.reshape(-1, 1)
         y = cod_subset["crude_adj"].values
         model = LinearRegression().fit(X, y)
         models[cod] = {
@@ -1330,7 +1594,7 @@ def display_cdc_cod_trends(n_clicks, active_tab, option_value, age_group_value):
         }
 
     # make the predictions
-    test_df = cod_all[(cod_all["year"] >= TRAIN_START_YEAR)]
+    test_df = cod_all[(cod_all["year"] >= DEATH_TRAIN_START_YEAR)]
     test_df = (
         test_df.groupby(["year", CATEGORY_COL])[["crude_adj", "deaths", "population"]]
         .sum()
@@ -1339,7 +1603,7 @@ def display_cdc_cod_trends(n_clicks, active_tab, option_value, age_group_value):
 
     for cod, model in models.items():
         mask = test_df[CATEGORY_COL] == cod
-        X = (test_df.loc[mask, "year"] - TRAIN_START_YEAR).values.reshape(-1, 1)
+        X = (test_df.loc[mask, "year"] - DEATH_TRAIN_START_YEAR).values.reshape(-1, 1)
         test_df.loc[mask, "predictions"] = model["model"].predict(X)
 
     test_df["diff_pct"] = (test_df["crude_adj"] - test_df["predictions"]) / test_df[
@@ -1358,9 +1622,19 @@ def display_cdc_cod_trends(n_clicks, active_tab, option_value, age_group_value):
             df=test_df[test_df[CATEGORY_COL] == option_value],
             x_axis="year",
             rates=["crude_adj", "predictions"],
+            secondary="population",
             display=True,
         )
         tab_content = html.Div([dcc.Graph(figure=cdc_cod_trends_chart)])
+    # chart pct
+    elif active_tab == f"{FILTER_COD_TRENDS_PREFIX}-tab-trends-pct":
+        cod_subset = test_df[test_df[CATEGORY_COL] == option_value]
+        chart = _excess_pct_chart(
+            x=cod_subset["year"],
+            pct=cod_subset["diff_pct"],
+            title=f"Excess % (crude_adj / predictions - 1): {option_value}",
+        )
+        tab_content = html.Div([dcc.Graph(figure=chart)])
     # table amount
     elif active_tab == f"{FILTER_COD_TRENDS_PREFIX}-tab-actuals":
         cdc_cod_trends_chart = charters.chart(
@@ -1470,30 +1744,66 @@ def display_cdc_cod_trends(n_clicks, active_tab, option_value, age_group_value):
 
 @callback(
     [
-        Output("cdc-pop-trends-tab-content", "children"),
+        Output(f"{FILTER_POP_TRENDS_PREFIX}-tab-content", "children"),
+        Output(
+            {
+                "type": "filter-str",
+                "prefix": FILTER_POP_TRENDS_PREFIX,
+                "index": "age_groups",
+            },
+            "options",
+        ),
+        Output(
+            {
+                "type": "filter-str",
+                "prefix": FILTER_POP_TRENDS_PREFIX,
+                "index": "gender",
+            },
+            "options",
+        ),
         Output("cdc-toast", "is_open", allow_duplicate=True),
         Output("cdc-toast", "children", allow_duplicate=True),
     ],
     [
         Input("button-pop-trends", "n_clicks"),
-        Input("cdc-pop-trends-tabs", "active_tab"),
+        Input(f"{FILTER_POP_TRENDS_PREFIX}-tabs", "active_tab"),
+    ],
+    [
+        State(
+            {
+                "type": "filter-str",
+                "prefix": FILTER_POP_TRENDS_PREFIX,
+                "index": "age_groups",
+            },
+            "value",
+        ),
+        State(
+            {
+                "type": "filter-str",
+                "prefix": FILTER_POP_TRENDS_PREFIX,
+                "index": "gender",
+            },
+            "value",
+        ),
     ],
 )
-def display_cdc_pop_trends(n_clicks, active_tab):
+def display_cdc_pop_trends(n_clicks, active_tab, age_group_value, gender_value):
     """Create cdc pop trends."""
     if n_clicks is None:
         raise dash.exceptions.PreventUpdate
 
     # initialize
     db_filepath = helpers.FILES_PATH / "integrations" / "cdc" / "cdc.sql"
+    hmd_db_filepath = helpers.FILES_PATH / "integrations" / "hmd" / "hmd.sql"
 
     # get the data
     try:
         mcd99_mi = cdc.get_cdc_data_sql(db_filepath=db_filepath, table_name="mcd99_mi")
         mcd18_mi = cdc.get_cdc_data_sql(db_filepath=db_filepath, table_name="mcd18_mi")
+        hmd_df = hmd.get_hmd_data_sql(db_filepath=hmd_db_filepath, table_name="hmd")
     except Exception as e:
         logger.error(f"Failed to load table: {e}")
-        return dash.no_update, True, f"Failed to load data: {e}"
+        return dash.no_update, dash.no_update, True, f"Failed to load data: {e}"
 
     # filter and concat
     mcd18_mi = mcd18_mi[mcd18_mi["year"] >= NEW_DATASET_START_YEAR]
@@ -1507,6 +1817,31 @@ def display_cdc_pop_trends(n_clicks, active_tab):
     )
     excess = excess.rename(columns={"value": "mapped_age"})
 
+    # get group options
+    age_group_options = [
+        {"label": str(v), "value": v}
+        for v in excess.loc[excess["mapped_age"].notna(), "age_groups"]
+        .dropna()
+        .unique()
+    ]
+    gender_options = list(excess["gender"].dropna().unique())
+
+    # filter the age groups
+    include_age_groups = age_group_value if age_group_value else cdc.AGE_GROUP_ORDER
+    excess = excess[excess["age_groups"].isin(include_age_groups)]
+
+    # filter the genders
+    include_genders = gender_value if gender_value else gender_options
+    excess = excess[excess["gender"].isin(include_genders)]
+    if excess.empty:
+        logger.error("No data for the selected age groups and genders.")
+        return (
+            dash.no_update,
+            age_group_options,
+            True,
+            "No data for the selected age groups and genders.",
+        )
+
     # normalize the partial deaths
     excess["deaths"] = excess["deaths"].astype(float)
     data_through = pd.Timestamp(mcd18_mi["data_through"].max())
@@ -1516,85 +1851,74 @@ def display_cdc_pop_trends(n_clicks, active_tab):
     mask = excess["year"] == data_through.year
     excess.loc[mask, "deaths"] *= factor_parial_year
 
-    # group by year and mapped age
+    # group by year, mapped age, and gender
     excess_grouped = (
-        excess.groupby(["year", "mapped_age"], observed=True)
+        excess.groupby(["year", "mapped_age", "age_groups", "gender"], observed=True)
         .sum(numeric_only=True)
         .reset_index()
     )
-    excess_grouped = excess_grouped[(excess_grouped["year"] >= TRAIN_START_YEAR)]
     max_year = excess_grouped["year"].max()
-    base_year = max_year - 2
+
+    # merge in HMD population in place of CDC population
+    # HMD population has more dynamic population data and
+    # adjusts older age groups to be more accurate than CDC population data
+    labels = [o["value"] for o in age_group_options if o["value"] != "Not Stated"]
+    hmd_grouped = _hmd_exposure_by_age_gender(hmd_df=hmd_df, age_groups=labels)
+    excess_grouped = excess_grouped.merge(
+        hmd_grouped,
+        on=["year", "age_groups", "gender"],
+        how="left",
+        validate="many_to_one",
+    )
+    excess_grouped["population"] = excess_grouped.pop("hmd_exposure").combine_first(
+        excess_grouped["population"]
+    )
+    excess_grouped.loc[(excess_grouped["age_groups"] == "Not Stated"), "population"] = (
+        np.nan
+    )
 
     # update population for provision years using trend
-    train_df = excess_grouped[
-        (excess_grouped["year"] >= TRAIN_START_YEAR)
-        & (excess_grouped["year"] <= TRAIN_END_YEAR)
-    ]
-    train_df = (
-        train_df.groupby(["year", "mapped_age"])["population"].sum().reset_index()
+    excess_grouped = _trend_population(
+        pop_df=excess_grouped,
+        group_col=["mapped_age", "gender"],
+        train_start_year=POP_TRAIN_START_YEAR,
+        train_end_year=POP_TRAIN_END_YEAR,
     )
-
-    # create the linear age models
-    models = {}
-    for age in train_df["mapped_age"].unique():
-        age_subset = train_df[train_df["mapped_age"] == age]
-        X = (age_subset["year"] - TRAIN_START_YEAR).values.reshape(-1, 1)
-        y = age_subset["population"].values
-        model = LinearRegression().fit(X, y)
-        models[age] = {
-            "model": model,
-            "coef": model.coef_[0],
-            "intercept": model.intercept_,
-        }
-    bases = (
-        excess_grouped[excess_grouped["year"] == base_year]
-        .set_index("mapped_age")["population"]
-        .to_dict()
-    )
-    coefs = {age: m["coef"] / m["intercept"] for age, m in models.items()}
-
-    # update population for provision years
-    for year in [base_year + 1, base_year + 2]:
-        mask = excess_grouped["year"] == year
-        for age in excess_grouped.loc[mask, "mapped_age"].unique():
-            coef = coefs.get(age, 0)
-            base = bases.get(age, 0)
-            idx = (excess_grouped["year"] == year) & (
-                excess_grouped["mapped_age"] == age
-            )
-            excess_grouped.loc[idx, "population"] = (1 + coef) ** (
-                year - base_year
-            ) * base
+    excess_grouped = excess_grouped[(excess_grouped["year"] >= DEATH_TRAIN_START_YEAR)]
 
     # calculate qx_raw
     excess_grouped["qx_raw"] = excess_grouped["deaths"] / excess_grouped["population"]
-    forecast_years = max_year - TRAIN_END_YEAR
+    forecast_years = max_year - DEATH_TRAIN_END_YEAR
 
-    # model using Lee-Carter
+    # model using Lee-Carter, fit separately for each gender
     train_df = excess_grouped[
-        (excess_grouped["year"] >= TRAIN_START_YEAR)
-        & (excess_grouped["year"] <= TRAIN_END_YEAR)
+        (excess_grouped["year"] >= DEATH_TRAIN_START_YEAR)
+        & (excess_grouped["year"] <= DEATH_TRAIN_END_YEAR)
     ]
-    model = core.LeeCarter(
-        age_col="mapped_age",
-        year_col="year",
-        actual_col="deaths",
-        expose_col="population",
-        interval=1,
-    )
-    fit_df = model.structure_df(train_df)
-    fit_df = model.fit(fit_df)
+    gender_forecasts = []
+    for gender, gender_train_df in train_df.groupby("gender"):
+        model = core.LeeCarter(
+            age_col="mapped_age",
+            year_col="year",
+            actual_col="deaths",
+            expose_col="population",
+            interval=1,
+        )
+        fit_df = model.structure_df(gender_train_df)
+        fit_df = model.fit(fit_df)
 
-    # forecast
-    forecast_df = model.forecast(years=forecast_years)
-    forecast_df = pd.concat(
-        [fit_df[["year", "mapped_age", "qx_lc"]], forecast_df], axis=0
-    ).reset_index()
+        # forecast
+        gender_forecast_df = model.forecast(years=forecast_years)
+        gender_forecast_df = pd.concat(
+            [fit_df[["year", "mapped_age", "qx_lc"]], gender_forecast_df], axis=0
+        )
+        gender_forecast_df["gender"] = gender
+        gender_forecasts.append(gender_forecast_df)
+    forecast_df = pd.concat(gender_forecasts, axis=0, ignore_index=True)
     excess_grouped = pd.merge(
         excess_grouped,
-        forecast_df[["mapped_age", "year", "qx_lc"]],
-        on=["mapped_age", "year"],
+        forecast_df[["mapped_age", "gender", "year", "qx_lc"]],
+        on=["mapped_age", "gender", "year"],
         how="left",
     )
     excess_grouped["deaths_lc"] = excess_grouped["population"] * excess_grouped["qx_lc"]
@@ -1605,34 +1929,47 @@ def display_cdc_pop_trends(n_clicks, active_tab):
         .sum(numeric_only=True)
         .reset_index()
     )
-    result["excess_lc"] = result["deaths"] / result["deaths_lc"]
+    result["excess_lc_pct"] = result["deaths"] / result["deaths_lc"]
     result["crude_rt"] = result["deaths"] / result["population"] * 100000
     result["crude_rt_lc"] = result["deaths_lc"] / result["population"] * 100000
 
     # chart
-    if active_tab == "cdc-pop-trends-tab-excess-chart":
+    if active_tab == f"{FILTER_POP_TRENDS_PREFIX}-tab-excess-chart":
         chart = charters.compare_rates(
             result,
             x_axis="year",
             rates=["crude_rt", "crude_rt_lc"],
+            secondary="population",
+        )
+        tab_content = html.Div([dcc.Graph(figure=chart)])
+    # chart pct
+    elif active_tab == f"{FILTER_POP_TRENDS_PREFIX}-tab-excess-chart-pct":
+        chart = _excess_pct_chart(
+            x=result["year"],
+            pct=result["crude_rt"] / result["crude_rt_lc"] - 1,
+            title="Excess % (crude_rt / crude_rt_lc - 1)",
         )
         tab_content = html.Div([dcc.Graph(figure=chart)])
     # table
-    elif active_tab == "cdc-pop-trends-tab-excess-table":
+    elif active_tab == f"{FILTER_POP_TRENDS_PREFIX}-tab-excess-table":
         columnDefs = dash_formats.get_column_defs(result)
         grid = dag.AgGrid(
-            id={"type": "data-table", "tab": "excess-table", "page": "cdc-pop-trends"},
+            id={
+                "type": "data-table",
+                "tab": "excess-table",
+                "page": FILTER_POP_TRENDS_PREFIX,
+            },
             rowData=result.to_dict("records"),
             columnDefs=columnDefs,
         )
         export_button = common_build._build_export_button(
-            "excess-table", "cdc-pop-trends"
+            "excess-table", FILTER_POP_TRENDS_PREFIX
         )
         tab_content = html.Div([export_button, grid])
     else:
         tab_content = dash.no_update
 
-    return tab_content, False, ""
+    return tab_content, age_group_options, gender_options, False, ""
 
 
 @callback(
@@ -1976,6 +2313,7 @@ def display_cdc_weekly(n_clicks, active_tab):
     [
         Input("button-mi", "n_clicks"),
         Input(f"{FILTER_MI_PREFIX}-tabs", "active_tab"),
+        Input(f"{FILTER_MI_PREFIX}-rolling-years", "value"),
     ],
     [
         State(
@@ -1986,13 +2324,24 @@ def display_cdc_weekly(n_clicks, active_tab):
         ),
     ],
 )
-def display_cdc_mi(n_clicks, active_tab, cdc_mi_str_filters, cdc_mi_num_filters):
+def display_cdc_mi(
+    n_clicks, active_tab, rolling_years, cdc_mi_str_filters, cdc_mi_num_filters
+):
     """Create cdc mi."""
     if n_clicks is None:
         raise dash.exceptions.PreventUpdate
 
+    # rolling years for the average mi (fall back to default if blank/invalid)
+    try:
+        rolling_years = int(rolling_years)
+    except (TypeError, ValueError):
+        rolling_years = ROLLING_MI_YEARS
+    if rolling_years < 1:
+        rolling_years = ROLLING_MI_YEARS
+
     # initialize
     db_filepath = helpers.FILES_PATH / "integrations" / "cdc" / "cdc.sql"
+    hmd_db_filepath = helpers.FILES_PATH / "integrations" / "hmd" / "hmd.sql"
     states_info = dh._inputs_flatten_list(callback_context.states_list)
 
     # get the data
@@ -2000,6 +2349,7 @@ def display_cdc_mi(n_clicks, active_tab, cdc_mi_str_filters, cdc_mi_num_filters)
         mcd79_mi = cdc.get_cdc_data_sql(db_filepath=db_filepath, table_name="mcd79_mi")
         mcd99_mi = cdc.get_cdc_data_sql(db_filepath=db_filepath, table_name="mcd99_mi")
         mcd18_mi = cdc.get_cdc_data_sql(db_filepath=db_filepath, table_name="mcd18_mi")
+        hmd_df = hmd.get_hmd_data_sql(db_filepath=hmd_db_filepath, table_name="hmd")
     except Exception as e:
         logger.error(f"Failed to load table: {e}")
         return dash.no_update, dash.no_update, True, f"Failed to load data: {e}"
@@ -2017,6 +2367,35 @@ def display_cdc_mi(n_clicks, active_tab, cdc_mi_str_filters, cdc_mi_num_filters)
     )
     mi = mi.drop("age_groups", axis=1)
     mi = mi.rename(columns={"value": "age_groups"})
+
+    # collapse to the remapped age groups (e.g. 5-9 and 10-14 -> 5-14) so each
+    # year / age group / gender has a single row before merging HMD exposure
+    mi = mi.groupby(["year", "age_groups", "gender"], as_index=False)[
+        ["deaths", "population"]
+    ].sum()
+
+    # merge in HMD exposure in place of CDC population
+    # HMD population has more dynamic population data and
+    # adjusts older age groups to be more accurate than CDC population data
+    labels = [v for v in mi["age_groups"].unique() if v != "Not Stated"]
+    hmd_grouped = _hmd_exposure_by_age_gender(hmd_df=hmd_df, age_groups=labels)
+    mi = mi.merge(
+        hmd_grouped,
+        on=["year", "age_groups", "gender"],
+        how="left",
+        validate="one_to_one",
+    )
+    mi["population"] = mi.pop("hmd_exposure").combine_first(mi["population"])
+    mi.loc[(mi["age_groups"] == "Not Stated"), "population"] = np.nan
+
+    # update population for provisional years using trend
+    mi = _trend_population(
+        pop_df=mi,
+        group_col=["age_groups", "gender"],
+        train_start_year=POP_TRAIN_START_YEAR,
+        train_end_year=POP_TRAIN_END_YEAR,
+    )
+
     mi["age_groups"] = pd.Categorical(
         mi["age_groups"], categories=cdc.AGE_GROUP_ORDER, ordered=True
     )
@@ -2028,7 +2407,7 @@ def display_cdc_mi(n_clicks, active_tab, cdc_mi_str_filters, cdc_mi_num_filters)
 
     # filter the data
     filtered_mi = dh.filter_data(df=mi, callback_context=states_info)
-    mi_df = cdc.calc_mi(df=filtered_mi, rolling=ROLLING_MI_YEARS)
+    mi_df = cdc.calc_mi(df=filtered_mi, rolling=rolling_years)
 
     # chart
     if active_tab == f"{FILTER_MI_PREFIX}-tab-mi-year-chart":
@@ -2036,7 +2415,12 @@ def display_cdc_mi(n_clicks, active_tab, cdc_mi_str_filters, cdc_mi_num_filters)
         cdc_mi_chart = charters.compare_rates(
             df=mi_df,
             x_axis="year",
-            rates=["1_year_mi_pct", f"{ROLLING_MI_YEARS}_year_mi_pct", "whl_3_pct"],
+            rates=[
+                "1_year_mi_pct",
+                f"{rolling_years}_year_mi_pct",
+                f"{rolling_years}_year_geo_mi_pct",
+                "whl_3_pct",
+            ],
         )
         tab_content = html.Div([dcc.Graph(figure=cdc_mi_chart)])
     # table
@@ -2062,7 +2446,7 @@ def display_cdc_mi(n_clicks, active_tab, cdc_mi_str_filters, cdc_mi_num_filters)
         cdc_mi_chart = charters.compare_rates(
             df=mi_df[mi_df["year"] == mi_df["year"].max()],
             x_axis="age_groups_order",
-            rates=["1_year_mi_pct", f"{ROLLING_MI_YEARS}_year_mi_pct", "whl_3_pct"],
+            rates=["1_year_mi_pct", f"{rolling_years}_year_mi_pct", "whl_3_pct"],
         )
         tab_content = html.Div([dcc.Graph(figure=cdc_mi_chart)])
     else:
@@ -2095,6 +2479,147 @@ def display_cdc_mi(n_clicks, active_tab, cdc_mi_str_filters, cdc_mi_num_filters)
 #  | |_ | | | | '_ \ / __| __| |/ _ \| '_ \/ __|
 #  |  _|| |_| | | | | (__| |_| | (_) | | | \__ \
 #  |_|   \__,_|_| |_|\___|\__|_|\___/|_| |_|___/
+
+
+def _hmd_exposure_by_age_gender(
+    hmd_df: pd.DataFrame,
+    age_groups: list[str],
+) -> pd.DataFrame:
+    """
+    Aggregate HMD single-age exposure into CDC age groups by gender.
+
+    Parameters
+    ----------
+    hmd_df : pd.DataFrame
+        HMD DataFrame with "year", "age", "female_exposure", and
+        "male_exposure" columns.
+    age_groups : list[str]
+        CDC age group labels (e.g. "< 1 year", "1-4 years", "85+ years"),
+        excluding "Not Stated". The lower bound of each label is used as the
+        bin edge, so the labels must be contiguous.
+
+    Returns
+    -------
+    hmd_grouped : pd.DataFrame
+        DataFrame with "year", "age_groups", "gender" ("Female" / "Male"),
+        and "hmd_exposure" columns.
+
+    """
+    lower_bounds = [
+        0 if v.startswith("<") else int(v.split("-")[0].split("+")[0].split()[0])
+        for v in age_groups
+    ]
+    order = np.argsort(lower_bounds)
+    labels = [age_groups[i] for i in order]
+    bins = [lower_bounds[i] for i in order] + [np.inf]
+
+    hmd_grouped = (
+        hmd_df.assign(
+            age_groups=pd.cut(hmd_df["age"], bins=bins, labels=labels, right=False)
+        )
+        .groupby(["year", "age_groups"], observed=True, as_index=False)[
+            ["female_exposure", "male_exposure"]
+        ]
+        .sum()
+        .rename(columns={"female_exposure": "Female", "male_exposure": "Male"})
+        .melt(
+            id_vars=["year", "age_groups"],
+            value_vars=["Female", "Male"],
+            var_name="gender",
+            value_name="hmd_exposure",
+        )
+    )
+    hmd_grouped["age_groups"] = hmd_grouped["age_groups"].astype(str)
+
+    # HMD stores exposure as 0 for years without exposure yet (e.g. latest year)
+    hmd_grouped["hmd_exposure"] = hmd_grouped["hmd_exposure"].replace(0, np.nan)
+
+    return hmd_grouped
+
+
+def _trend_population(
+    pop_df: pd.DataFrame,
+    group_col: str | list,
+    train_start_year: int,
+    train_end_year: int,
+) -> pd.DataFrame:
+    """
+    Extrapolate population for the provisional years using a linear trend.
+
+    Population stats have a lag, so every year after `train_end_year` through
+    the current (max) year is replaced by the `train_end_year` population grown
+    at the trended rate fit on train_start_year-train_end_year for each group.
+    The number of forecast years is current year - train_end_year.
+
+    Parameters
+    ----------
+    pop_df : pd.DataFrame
+        DataFrame with "year", group_col, and "population" columns, with one
+        row per year and group.
+    group_col : str | list
+        The column(s) to fit a separate population trend for
+        (e.g. "age group", or ["mapped_age", "gender"]).
+    train_start_year : int
+        The first year (inclusive) used to fit the population trend.
+    train_end_year : int
+        The last year (inclusive) used to fit the population trend. This is
+        also the base year the trend is projected from.
+
+    Returns
+    -------
+    pop_df : pd.DataFrame
+        DataFrame with the population updated for the provisional years.
+
+    """
+    pop_df = pop_df.copy()
+    group_cols = [group_col] if isinstance(group_col, str) else list(group_col)
+    max_year = pop_df["year"].max()
+    forecast_years = max_year - train_end_year
+    base_year = max_year - forecast_years
+
+    # train the population trend
+    train_df = pop_df[
+        (pop_df["age_groups"] != "Not Stated")
+        & (pop_df["year"] >= train_start_year)
+        & (pop_df["year"] <= train_end_year)
+    ]
+    train_df = (
+        train_df.groupby(["year", *group_cols], observed=True)["population"]
+        .sum()
+        .reset_index()
+    )
+
+    # create the linear group models
+    models = {}
+    for group, group_subset in train_df.groupby(group_cols, observed=True):
+        X = (group_subset["year"] - train_start_year).values.reshape(-1, 1)
+        y = group_subset["population"].values
+        model = LinearRegression().fit(X, y)
+        models[group] = {
+            "model": model,
+            "coef": model.coef_[0],
+            "intercept": model.intercept_,
+        }
+    bases = (
+        pop_df[pop_df["year"] == base_year]
+        .groupby(group_cols, observed=True)["population"]
+        .sum()
+        .to_dict()
+    )
+    coefs = {group: m["coef"] / m["intercept"] for group, m in models.items()}
+
+    # prediction
+    for year in [base_year + 1, base_year + 2]:
+        for group, base in bases.items():
+            group_key = group if isinstance(group, tuple) else (group,)
+            idx = (pop_df["age_groups"] != "Not Stated") & (pop_df["year"] == year)
+            for col, val in zip(group_cols, group_key, strict=True):
+                idx &= pop_df[col] == val
+            pop_df.loc[idx, "population"] = (1 + coefs.get(group, 0)) ** (
+                year - base_year
+            ) * base
+
+    return pop_df
 
 
 def refresh_cdc_data() -> None:

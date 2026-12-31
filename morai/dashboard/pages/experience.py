@@ -1,8 +1,4 @@
-"""
-Experience dashboard.
-
-Uses Serverside for storing the filter_dict, as it contains dash components.
-"""
+"""Experience dashboard."""
 
 import ast
 
@@ -15,7 +11,6 @@ from dash_extensions.enrich import (
     ALL,
     Input,
     Output,
-    Serverside,
     State,
     callback,
     callback_context,
@@ -360,10 +355,16 @@ def _build_bookmarks_card():
     [Input("store-dataset", "data")],
     [State("store-config", "data"), State("store-filter-values", "data")],
 )
-def load_data(dataset, config, saved_filter_values):
+def load_data(dataset_name, config, saved_filter_values):
     """Load data and create selectors."""
-    if dataset is None:
+    if not dataset_name or config is None:
         raise dash.exceptions.PreventUpdate
+
+    try:
+        config = dh.get_trusted_config(config)
+        dataset = dh.load_dataset(config)
+    except (ValueError, FileNotFoundError) as err:
+        raise dash.exceptions.PreventUpdate from err
 
     logger.debug("generate selectors and filters")
     filter_dict = dh.generate_filters(
@@ -408,9 +409,16 @@ def load_data(dataset, config, saved_filter_values):
         color="LightSkyBlue",
     )
 
+    # Store only plain JSON-serializable filter metadata in the browser session
+    filter_metadata = {
+        "str_cols": filter_dict["str_cols"],
+        "num_cols": filter_dict["num_cols"],
+        "cat_values": filter_dict["cat_values"],
+        "min_max": filter_dict["min_max"],
+    }
+
     return (
-        # setting a key will avoid multiple versions of the same dataset
-        Serverside(filter_dict, key=f"{config['general']['dataset']}_filter"),
+        filter_metadata,
         selectors_default,
         filter_dict["filters"],
         card,
@@ -460,7 +468,10 @@ def update_tab_content(
 
     try:
         logger.debug("creating tab content")
+        config = dh.get_trusted_config(config)
+        dataset = dh.load_dataset(config)
         config_dataset = config["datasets"][config["general"]["dataset"]]
+        allowed_features = set(config_dataset["columns"]["features"])
 
         # callback context
         states_info = dh._inputs_flatten_list(callback_context.states_list)
@@ -496,11 +507,21 @@ def update_tab_content(
         # filter the dataset - only filter what's needed
         # pre-collect to avoid multiple downstream collections
         logger.debug("filtering dataset")
+        str_cols = (
+            [col for col in filter_dict.get("str_cols", []) if col in allowed_features]
+            if isinstance(filter_dict, dict)
+            else None
+        )
+        num_cols = (
+            [col for col in filter_dict.get("num_cols", []) if col in allowed_features]
+            if isinstance(filter_dict, dict)
+            else None
+        )
         filtered_df = dh.filter_data(
             df=dataset,
             callback_context=states_info,
-            str_cols=filter_dict["str_cols"],
-            num_cols=filter_dict["num_cols"],
+            str_cols=str_cols,
+            num_cols=num_cols,
         )
         if isinstance(filtered_df, pl.LazyFrame):
             filtered_df = filtered_df.collect().lazy()
@@ -858,6 +879,9 @@ def update_active_filters_card(
     str_filters, num_filters, str_filter_ids, num_filter_ids, filter_dict
 ):
     """Update the card showing active filters."""
+    if not isinstance(filter_dict, dict):
+        raise dash.exceptions.PreventUpdate
+
     active_filters = []
 
     # Check string filters
@@ -922,7 +946,7 @@ def save_filter_state(str_vals, num_vals, str_ids, num_ids):
 )
 def reset_filters(n_clicks, filter_dict):
     """Clear the filters."""
-    if not n_clicks:
+    if not n_clicks or not isinstance(filter_dict, dict):
         raise dash.exceptions.PreventUpdate
     str_reset = [[]] * len(filter_dict["str_cols"])
     num_reset = [

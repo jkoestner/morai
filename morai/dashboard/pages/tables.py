@@ -13,6 +13,7 @@ import dash_mantine_components as dmc
 import numpy as np
 import pandas as pd
 import plotly.graph_objects as go
+import requests
 from dash_extensions.enrich import (
     ALL,
     Input,
@@ -27,12 +28,16 @@ from dash_extensions.enrich import (
 from morai.dashboard.components import dash_formats
 from morai.dashboard.utils import dashboard_helper as dh
 from morai.experience import charters, tables
+from morai.integrations import soa
 from morai.utils import custom_logger, helpers
 from morai.utils.custom_logger import suppress_logs
 
 logger = custom_logger.setup_logging(__name__)
 
 dash.register_page(__name__, path="/tables", title="morai - Tables", order=4)
+
+_SOA_SEARCH_LIMIT = 50
+_SOA_PLACEHOLDER = "Search SOA tables (e.g. 'vbt', '2015 vbt male', or '3249')..."
 
 
 #   _                            _
@@ -181,7 +186,18 @@ def layout():
                                                     md=3,
                                                 ),
                                                 dbc.Col(
-                                                    html.Div(id="table-1-card"),
+                                                    html.Div(
+                                                        dcc.Dropdown(
+                                                            id="table-1-id",
+                                                            options=_build_soa_dropdown_options(),
+                                                            value=None,
+                                                            placeholder=_SOA_PLACEHOLDER,
+                                                            searchable=True,
+                                                            clearable=True,
+                                                            search_order="original",
+                                                        ),
+                                                        id="table-1-card",
+                                                    ),
                                                     xs=12,
                                                     md=9,
                                                 ),
@@ -250,7 +266,18 @@ def layout():
                                                     md=3,
                                                 ),
                                                 dbc.Col(
-                                                    html.Div(id="table-2-card"),
+                                                    html.Div(
+                                                        dcc.Dropdown(
+                                                            id="table-2-id",
+                                                            options=_build_soa_dropdown_options(),
+                                                            value=None,
+                                                            placeholder=_SOA_PLACEHOLDER,
+                                                            searchable=True,
+                                                            clearable=True,
+                                                            search_order="original",
+                                                        ),
+                                                        id="table-2-card",
+                                                    ),
                                                     xs=12,
                                                     md=9,
                                                 ),
@@ -521,69 +548,61 @@ def layout():
 
 
 @callback(
-    [Output("table-1-card", "children")],
+    [
+        Output("table-1-id", "options", allow_duplicate=True),
+        Output("table-1-id", "value"),
+        Output("table-1-id", "placeholder"),
+    ],
     [Input("table-1-radio", "value")],
+    prevent_initial_call=True,
 )
 def set_table_1_input(value):
-    """Set the table 1 input based on the radio button."""
-    if value == "soa table":
-        input_box = dbc.Input(
-            type="number",
-            id="table-1-id",
-            placeholder="example 3249",
-        )
-    elif value == "file":
-        input_box = (
-            dcc.Dropdown(
-                id="table-1-id",
-                options=[
-                    {"label": key, "value": key}
-                    for key in dh.list_files_in_folder(helpers.FILES_PATH / "rates")
-                    if key.endswith((".csv", ".xlsx"))
-                ],
-                placeholder="Select a file",
-            ),
-        )
-    else:
-        input_box = dcc.Dropdown(
-            id="table-1-id",
-            options=tables.get_rates(),
-            placeholder="Select a file",
-        )
-    return input_box
+    """Update Table 1 dropdown options when the source radio changes."""
+    return _get_table_selector_props(value)
 
 
 @callback(
-    [Output("table-2-card", "children")],
+    Output("table-1-id", "options", allow_duplicate=True),
+    Input("table-1-id", "search_value"),
+    [State("table-1-radio", "value"), State("table-1-id", "value")],
+    prevent_initial_call=True,
+)
+def search_table_1_soa(search_value, radio_value, selected_value):
+    """Fuzzy-search SOA tables dynamically for Table 1."""
+    if radio_value != "soa table":
+        raise dash.exceptions.PreventUpdate
+    return _build_soa_dropdown_options(
+        query=search_value, selected_value=selected_value
+    )
+
+
+@callback(
+    [
+        Output("table-2-id", "options", allow_duplicate=True),
+        Output("table-2-id", "value"),
+        Output("table-2-id", "placeholder"),
+    ],
     [Input("table-2-radio", "value")],
+    prevent_initial_call=True,
 )
 def set_table_2_input(value):
-    """Set the table 2 input based on the radio button."""
-    if value == "soa table":
-        input_box = dbc.Input(
-            type="number",
-            id="table-2-id",
-            placeholder="example 3252",
-        )
-    elif value == "file":
-        input_box = (
-            dcc.Dropdown(
-                id="table-2-id",
-                options=[
-                    {"label": key, "value": key}
-                    for key in dh.list_files_in_folder(helpers.FILES_PATH / "rates")
-                    if key.endswith((".csv", ".xlsx"))
-                ],
-                placeholder="Select a file",
-            ),
-        )
-    else:
-        input_box = dcc.Dropdown(
-            id="table-2-id",
-            options=tables.get_rates(),
-            placeholder="Select a file",
-        )
-    return input_box
+    """Update Table 2 dropdown options when the source radio changes."""
+    return _get_table_selector_props(value)
+
+
+@callback(
+    Output("table-2-id", "options", allow_duplicate=True),
+    Input("table-2-id", "search_value"),
+    [State("table-2-radio", "value"), State("table-2-id", "value")],
+    prevent_initial_call=True,
+)
+def search_table_2_soa(search_value, radio_value, selected_value):
+    """Fuzzy-search SOA tables dynamically for Table 2."""
+    if radio_value != "soa table":
+        raise dash.exceptions.PreventUpdate
+    return _build_soa_dropdown_options(
+        query=search_value, selected_value=selected_value
+    )
 
 
 @callback(
@@ -1102,14 +1121,14 @@ def load_tables(table1_id, table2_id, table1_mi_years, table2_mi_years):
     logger.debug(f"loading table 1: {table1_id}")
     if isinstance(table1_id, str):
         # file
-        if table1_id.endswith((".csv", ".xlsx")):
+        if table1_id.lower().endswith((".csv", ".xlsx")):
             try:
-                filepath_1 = helpers.FILES_PATH / "rates" / table1_id
+                filepath_1 = dh.get_rate_filepath(table1_id)
                 table_1 = dh.read_table(filepath=filepath_1)
                 table_1_select_period = "Unknown"
                 table_1 = table_1.to_pandas()
-            except FileNotFoundError:
-                logger.warning(f"Table not found: {table1_id}")
+            except (FileNotFoundError, ValueError):
+                logger.warning(f"Table not found or invalid: {table1_id}")
                 warning_tuple = (True, f"Table not found: {table1_id}")
         # rate table
         else:
@@ -1119,32 +1138,38 @@ def load_tables(table1_id, table2_id, table1_mi_years, table2_mi_years):
                 mults_1 = mt.mult_table if mt.mult_table is not None else pd.DataFrame()
                 mi_table_1 = mt.mi_table
                 table_1_select_period = "Unknown"
-            except FileNotFoundError:
-                logger.warning(f"Table not found: {table1_id}")
+            except (FileNotFoundError, ValueError):
+                logger.warning(f"Table not found or invalid: {table1_id}")
                 warning_tuple = (True, f"Table not found: {table1_id}")
         # add age and duration columns if not present
-        table_1 = tables.add_aa_ia_dur_cols(table_1)
+        if not table_1.empty:
+            table_1 = tables.add_aa_ia_dur_cols(table_1)
     # soa table
-    else:
+    elif (
+        isinstance(table1_id, int) and not isinstance(table1_id, bool) and table1_id > 0
+    ):
         try:
             table_1 = mt.build_table_soa(table_list=[table1_id], extend=False)
             table_1_select_period = mt.select_period
-        except FileNotFoundError:
-            logger.warning(f"Table not found: {table1_id}")
+        except (FileNotFoundError, ValueError, requests.RequestException):
+            logger.warning(f"Table not found or could not be fetched: {table1_id}")
             warning_tuple = (True, f"Table not found: {table1_id}")
+    else:
+        logger.warning(f"Invalid table 1 identifier: {table1_id!r}")
+        warning_tuple = (True, f"Invalid table identifier: {table1_id}")
 
     # table_2
     logger.debug(f"loading table 2: {table2_id}")
     if isinstance(table2_id, str):
         # file
-        if table2_id.endswith((".csv", ".xlsx")):
+        if table2_id.lower().endswith((".csv", ".xlsx")):
             try:
-                filepath_2 = helpers.FILES_PATH / "rates" / table2_id
+                filepath_2 = dh.get_rate_filepath(table2_id)
                 table_2 = dh.read_table(filepath=filepath_2)
                 table_2_select_period = "Unknown"
                 table_2 = table_2.to_pandas()
-            except FileNotFoundError:
-                logger.warning(f"Table not found: {table2_id}")
+            except (FileNotFoundError, ValueError):
+                logger.warning(f"Table not found or invalid: {table2_id}")
                 warning_tuple = (True, f"Table not found: {table2_id}")
         # rate table
         else:
@@ -1154,19 +1179,25 @@ def load_tables(table1_id, table2_id, table1_mi_years, table2_mi_years):
                 mults_2 = mt.mult_table if mt.mult_table is not None else pd.DataFrame()
                 mi_table_2 = mt.mi_table
                 table_2_select_period = "Unknown"
-            except FileNotFoundError:
-                logger.warning(f"Table not found: {table2_id}")
+            except (FileNotFoundError, ValueError):
+                logger.warning(f"Table not found or invalid: {table2_id}")
                 warning_tuple = (True, f"Table not found: {table2_id}")
         # add age and duration columns if not present
-        table_2 = tables.add_aa_ia_dur_cols(table_2)
+        if not table_2.empty:
+            table_2 = tables.add_aa_ia_dur_cols(table_2)
     # soa table
-    else:
+    elif (
+        isinstance(table2_id, int) and not isinstance(table2_id, bool) and table2_id > 0
+    ):
         try:
             table_2 = mt.build_table_soa(table_list=[table2_id], extend=False)
             table_2_select_period = mt.select_period
-        except FileNotFoundError:
-            logger.warning(f"Table not found: {table2_id}")
+        except (FileNotFoundError, ValueError, requests.RequestException):
+            logger.warning(f"Table not found or could not be fetched: {table2_id}")
             warning_tuple = (True, f"Table not found: {table2_id}")
+    else:
+        logger.warning(f"Invalid table 2 identifier: {table2_id!r}")
+        warning_tuple = (True, f"Invalid table identifier: {table2_id}")
 
     return (
         table_1,
@@ -1373,3 +1404,29 @@ def get_su_graph(df, select_period, title):
     fig.update_traces(contours_coloring="heatmap", colorscale=colorscale)
 
     return dcc.Graph(figure=fig)
+
+
+def _build_soa_dropdown_options(
+    query: str | None = None,
+    selected_value: int | str | None = None,
+) -> list[dict]:
+    """Build fuzzy-matched SOA dropdown options while preserving selected value."""
+    return soa.build_dropdown_options(
+        query=query,
+        selected_value=selected_value,
+        limit=_SOA_SEARCH_LIMIT,
+    )
+
+
+def _get_table_selector_props(radio_value: str) -> tuple[list, None, str]:
+    """Return (options, value, placeholder) for a table dropdown by source mode."""
+    if radio_value == "soa table":
+        return _build_soa_dropdown_options(), None, _SOA_PLACEHOLDER
+    if radio_value == "file":
+        options = [
+            {"label": key, "value": key}
+            for key in dh.list_files_in_folder(helpers.FILES_PATH / "rates")
+            if key.lower().endswith((".csv", ".xlsx"))
+        ]
+        return options, None, "Select a file"
+    return tables.get_rates(), None, "Select a rate table"
